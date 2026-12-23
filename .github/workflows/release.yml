@@ -118,16 +118,8 @@ jobs:
           path: dist/*
 
   build-macos:
-    name: macOS (${{ matrix.arch }})
+    name: macOS (arm64 + x86_64)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -135,32 +127,41 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build release binaries (arm64 & x86_64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
 
-      - name: Package macOS .app bundle
+      - name: Package macOS .app bundles
         run: |
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
-          mkdir -p dist "PackCopy.app/Contents/MacOS" "PackCopy.app/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/packcopy" "PackCopy.app/Contents/MacOS/packcopy"
-          chmod +x "PackCopy.app/Contents/MacOS/packcopy"
+          mkdir -p dist
 
-          # Generate macOS AppIcon.icns from assets/icon.png
+          # Generate macOS AppIcon.icns once from assets/icon.png
           mkdir -p AppIcon.iconset
           for s in 16 32 128 256; do
             sips -z $s $s assets/icon.png --out "AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
             s2=$((s * 2))
             sips -z $s2 $s2 assets/icon.png --out "AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
           done
-          iconutil -c icns AppIcon.iconset -o "PackCopy.app/Contents/Resources/AppIcon.icns"
+          iconutil -c icns AppIcon.iconset -o AppIcon.icns
 
-          cat << EOF > "PackCopy.app/Contents/Info.plist"
+          package_macos() {
+            local ARCH="$1"
+            local TARGET="$2"
+            rm -rf PackCopy.app
+            mkdir -p "PackCopy.app/Contents/MacOS" "PackCopy.app/Contents/Resources"
+            cp "target/${TARGET}/release/packcopy" "PackCopy.app/Contents/MacOS/packcopy"
+            chmod +x "PackCopy.app/Contents/MacOS/packcopy"
+            cp AppIcon.icns "PackCopy.app/Contents/Resources/AppIcon.icns"
+
+            cat << EOF > "PackCopy.app/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -187,12 +188,16 @@ jobs:
           </plist>
           EOF
 
-          tar -czf "dist/packcopy-${TAG}-macos-${{ matrix.arch }}.tar.gz" PackCopy.app
+            tar -czf "dist/packcopy-${TAG}-macos-${ARCH}.tar.gz" PackCopy.app
+          }
+
+          package_macos arm64 aarch64-apple-darwin
+          package_macos x86_64 x86_64-apple-darwin
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.arch }}
+          name: macos-all
           path: dist/*
 
   build-windows:
