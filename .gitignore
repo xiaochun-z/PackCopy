@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Packaging & release temp outputs
+/dist
+/AppDir
+/AppIcon.iconset
+/appimagetool
+packcopy-*-linux-*
+packcopy-*-windows-*
+PackCopy.app/
+
+# Runtime temp files
+*.packcopy.tmp
+*.json.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

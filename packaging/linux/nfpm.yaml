@@ -1,0 +1,37 @@
+name: packcopy
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: PackCopy Contributors
+description: |
+  Cross-platform native GUI file copy tool with selective 7z compression.
+  Designed for archival migration with Beyond Compare-style synchronized dual panes.
+homepage: https://github.com/${GITHUB_REPOSITORY}
+license: MIT
+
+contents:
+  - src: ./target/release/packcopy
+    dst: /usr/bin/packcopy
+    file_info:
+      mode: 0755
+  - src: ./packaging/linux/packcopy.desktop
+    dst: /usr/share/applications/packcopy.desktop
+    file_info:
+      mode: 0644
+  - src: ./assets/icon.png
+    dst: /usr/share/icons/hicolor/256x256/apps/packcopy.png
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    recommends:
+      - 7zip
+  rpm:
+    recommends:
+      - p7zip
+  archlinux:
+    recommends:
+      - 7zip

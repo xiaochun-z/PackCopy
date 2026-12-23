@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PackCopy
+Comment=Cross-platform file copy tool with selective 7z compression
+Exec=packcopy
+Icon=packcopy
+Terminal=false
+Categories=Utility;Archiving;FileTools;
+StartupNotify=true
