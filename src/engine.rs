@@ -52,7 +52,7 @@ pub enum EngineEvent {
     TaskStarted {
         label: String,
         source_rel: String,
-        is_compress: bool,
+        kind: TaskKind,
     },
     TaskProgress {
         item_fraction: f32,
@@ -124,7 +124,7 @@ pub fn execute_tasks<F>(
         let _ = tx.send(EngineEvent::TaskStarted {
             label: action_label.clone(),
             source_rel: task.source_rel.clone(),
-            is_compress: task.kind == TaskKind::Compress,
+            kind: task.kind,
         });
         repaint();
 
@@ -265,6 +265,7 @@ where
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
+        let lang = config.effective_lang();
         let tx_prog = tx.clone();
         let repaint_prog = Arc::clone(repaint);
         let stdout_handle = thread::spawn(move || {
@@ -282,9 +283,13 @@ where
                 if last_emit.elapsed() >= Duration::from_millis(80) {
                     if let Some(pct) = extract_latest_percent(&accum) {
                         let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                        let detail = match lang {
+                            Lang::Zh => format!("robocopy 当前文件 {}%", pct),
+                            Lang::En => format!("robocopy current file {}%", pct),
+                        };
                         let _ = tx_prog.send(EngineEvent::TaskProgress {
                             item_fraction: frac,
-                            detail: format!("robocopy 拷贝中 {}%", pct),
+                            detail,
                         });
                         repaint_prog();
                         last_emit = Instant::now();

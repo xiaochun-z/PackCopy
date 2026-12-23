@@ -73,7 +73,7 @@ pub struct PackCopyApp {
     current_task_detail: String,
     current_item_fraction: f32,
     current_source_rel: Option<String>,
-    current_task_is_compress: bool,
+    current_task_kind: Option<TaskKind>,
     run_started_at: Option<Instant>,
     last_elapsed_secs: u64,
     logs: Vec<String>,
@@ -140,7 +140,7 @@ impl PackCopyApp {
             current_task_detail: String::new(),
             current_item_fraction: 0.0,
             current_source_rel: None,
-            current_task_is_compress: false,
+            current_task_kind: None,
             run_started_at: None,
             last_elapsed_secs: 0,
             logs: Vec::new(),
@@ -448,7 +448,7 @@ impl PackCopyApp {
                     EngineEvent::TaskStarted {
                         label,
                         source_rel,
-                        is_compress,
+                        kind,
                     } => {
                         self.current_task_label = label;
                         self.current_item_fraction = 0.0;
@@ -458,7 +458,7 @@ impl PackCopyApp {
                         } else {
                             Some(source_rel)
                         };
-                        self.current_task_is_compress = is_compress;
+                        self.current_task_kind = Some(kind);
                     }
                     EngineEvent::TaskProgress {
                         item_fraction,
@@ -501,6 +501,7 @@ impl PackCopyApp {
                             self.last_elapsed_secs = started.elapsed().as_secs();
                         }
                         self.current_source_rel = None;
+                        self.current_task_kind = None;
                         self.current_item_fraction = if cancelled {
                             self.current_item_fraction
                         } else {
@@ -733,12 +734,17 @@ impl PackCopyApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
+                let item_contribution = if self.current_task_kind == Some(TaskKind::CopyDir) {
+                    0.0
+                } else {
+                    self.current_item_fraction
+                };
                 let total_frac = if self.total_tasks == 0 {
                     0.0
                 } else if !self.is_running && self.completed_tasks >= self.total_tasks {
                     1.0
                 } else {
-                    ((self.completed_tasks as f32 + self.current_item_fraction)
+                    ((self.completed_tasks as f32 + item_contribution)
                         / self.total_tasks as f32)
                         .clamp(0.0, 1.0)
                 };
@@ -930,7 +936,7 @@ impl PackCopyApp {
                             completed_rel_paths: &self.completed_rel_paths,
                             failed_rel_paths: &self.failed_rel_paths,
                             current_rel: self.current_source_rel.as_deref(),
-                            current_is_comp: self.current_task_is_compress,
+                            current_task_kind: self.current_task_kind,
                             active_pct: (self.current_item_fraction * 100.0).round() as u32,
                         };
                         let mut row_idx = 0usize;
@@ -1457,7 +1463,7 @@ struct RowRenderCtx<'a> {
     completed_rel_paths: &'a HashSet<String>,
     failed_rel_paths: &'a HashSet<String>,
     current_rel: Option<&'a str>,
-    current_is_comp: bool,
+    current_task_kind: Option<TaskKind>,
     active_pct: u32,
 }
 
@@ -1642,7 +1648,9 @@ fn render_synced_row(
                         } else {
                             match row_state {
                                 RowRunState::InProgress => {
-                                    let text = if is_direct_active {
+                                    let show_row_pct = is_direct_active
+                                        && ctx.current_task_kind != Some(TaskKind::CopyDir);
+                                    let text = if show_row_pct {
                                         format!(
                                             "{} {} {}%",
                                             icon::ARROWS_CLOCKWISE,
@@ -1650,7 +1658,7 @@ fn render_synced_row(
                                             ctx.active_pct
                                         )
                                     } else {
-                                        format!("{} {}", icon::ARROWS_CLOCKWISE, t.in_progress_label)
+                                        format!("{} {}...", icon::ARROWS_CLOCKWISE, t.in_progress_label)
                                     };
                                     (text, active_amber)
                                 }
@@ -1790,17 +1798,23 @@ fn render_synced_row(
                         match row_state {
                             RowRunState::InProgress => {
                                 let label = if is_direct_active {
-                                    let verb = if ctx.current_is_comp {
-                                        t.compressing_verb
+                                    if ctx.current_task_kind == Some(TaskKind::CopyDir) {
+                                        format!("{} {}...", icon::ARROWS_CLOCKWISE, t.copying_verb)
                                     } else {
-                                        t.copying_verb
-                                    };
-                                    format!(
-                                        "{} {} {}%",
-                                        icon::ARROWS_CLOCKWISE,
-                                        verb,
-                                        ctx.active_pct
-                                    )
+                                        let verb = if ctx.current_task_kind
+                                            == Some(TaskKind::Compress)
+                                        {
+                                            t.compressing_verb
+                                        } else {
+                                            t.copying_verb
+                                        };
+                                        format!(
+                                            "{} {} {}%",
+                                            icon::ARROWS_CLOCKWISE,
+                                            verb,
+                                            ctx.active_pct
+                                        )
+                                    }
                                 } else {
                                     format!("{} {}...", icon::ARROWS_CLOCKWISE, t.in_progress_label)
                                 };
