@@ -10,10 +10,12 @@ use egui_phosphor::regular as icon;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DestProbe {
@@ -71,6 +73,8 @@ pub struct PackCopyApp {
     current_item_fraction: f32,
     current_source_rel: Option<String>,
     current_task_is_compress: bool,
+    run_started_at: Option<Instant>,
+    last_elapsed_secs: u64,
     logs: Vec<String>,
     status_banner: Option<(String, bool)>,
 
@@ -136,6 +140,8 @@ impl PackCopyApp {
             current_item_fraction: 0.0,
             current_source_rel: None,
             current_task_is_compress: false,
+            run_started_at: None,
+            last_elapsed_secs: 0,
             logs: Vec::new(),
             status_banner: None,
             pending_restore_session: saved_session,
@@ -311,6 +317,8 @@ impl PackCopyApp {
         self.save_current_session(true, full_snapshot);
 
         self.is_running = true;
+        self.run_started_at = Some(Instant::now());
+        self.last_elapsed_secs = 0;
         self.cancel_flag.store(false, Ordering::Relaxed);
         self.total_tasks = tasks.len();
         self.completed_tasks = 0;
@@ -447,6 +455,9 @@ impl PackCopyApp {
                     } => {
                         finished_info = Some((cancelled, failed));
                         self.is_running = false;
+                        if let Some(started) = self.run_started_at.take() {
+                            self.last_elapsed_secs = started.elapsed().as_secs();
+                        }
                         self.current_source_rel = None;
                         self.current_item_fraction = if cancelled {
                             self.current_item_fraction
@@ -654,16 +665,28 @@ impl PackCopyApp {
                         .clamp(0.0, 1.0)
                 };
 
+                let elapsed_secs = self
+                    .run_started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(self.last_elapsed_secs);
+                let elapsed_suffix = if self.total_tasks > 0 && (self.is_running || elapsed_secs > 0)
+                {
+                    format!(" — 已用时 {}", format_duration(elapsed_secs))
+                } else {
+                    String::new()
+                };
+
                 ui.horizontal(|ui| {
                     ui.label("总进度:");
                     ui.add(
                         egui::ProgressBar::new(total_frac)
                             .show_percentage()
                             .text(format!(
-                                "总进度: {} / {} 项 ({:.0}%)",
+                                "总进度: {} / {} 项 ({:.0}%){}",
                                 self.completed_tasks,
                                 self.total_tasks,
-                                total_frac * 100.0
+                                total_frac * 100.0,
+                                elapsed_suffix
                             )),
                     );
                 });
@@ -757,12 +780,30 @@ impl PackCopyApp {
                         ui.label(RichText::new("源目录 (左)").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(4.0);
-                            ui.label(RichText::new("子压").strong())
-                                .on_hover_text("一键将该目录下所有直接子文件夹分别设为 7z 压缩");
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(26.0, 20.0),
+                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    ui.label(RichText::new("子压").strong()).on_hover_text(
+                                        "一键将该目录下所有直接子文件夹分别设为压缩",
+                                    );
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(108.0, 20.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new("处理方式").strong());
+                                },
+                            );
                             ui.add_space(8.0);
-                            ui.label(RichText::new("处理方式").strong());
-                            ui.add_space(20.0);
-                            ui.label(RichText::new("大小").strong());
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(74.0, 20.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new("大小").strong());
+                                },
+                            );
                         });
                     },
                 );
@@ -1078,40 +1119,59 @@ impl PackCopyApp {
                     "启用排除规则（跳过匹配的目录与文件）",
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button("+ 前端").clicked() {
-                        append_exclude_preset(
-                            &mut self.settings_draft,
-                            &["node_modules", ".next", ".nuxt", "dist"],
-                        );
-                    }
-                    if ui.small_button("+ Rust/Python").clicked() {
-                        append_exclude_preset(
-                            &mut self.settings_draft,
-                            &["target", ".venv", "__pycache__", ".pytest_cache"],
-                        );
-                    }
-                    if ui.small_button("+ 系统垃圾").clicked() {
-                        append_exclude_preset(
-                            &mut self.settings_draft,
+                    let presets: &[(&str, &[&str])] = &[
+                        (
+                            "+ 前端/JS",
+                            &["node_modules", ".next", ".nuxt", "dist", ".vite", ".turbo"],
+                        ),
+                        ("+ Rust", &["target"]),
+                        (
+                            "+ Python",
+                            &[".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache"],
+                        ),
+                        ("+ Go", &["vendor", "bin", "*.test"]),
+                        (
+                            "+ C#/.NET",
+                            &["bin", "obj", "packages", ".vs", "TestResults"],
+                        ),
+                        ("+ Java/Kotlin", &[".gradle", "build", "out", "target"]),
+                        (
+                            "+ C/C++",
+                            &["build", "cmake-build-*", "CMakeFiles", "*.o", "*.obj"],
+                        ),
+                        (
+                            "+ 系统/IDE",
                             &[
                                 "$RECYCLE.BIN",
                                 "System Volume Information",
                                 "Thumbs.db",
                                 ".DS_Store",
+                                ".idea",
                             ],
-                        );
+                        ),
+                    ];
+                    for (label, items) in presets {
+                        let tip = format!("追加排除：\n{}", items.join(", "));
+                        if ui.small_button(*label).on_hover_text(tip).clicked() {
+                            append_exclude_preset(&mut self.settings_draft, items);
+                        }
                     }
                     if ui.small_button("清空").clicked() {
                         self.settings_draft.exclude_patterns.clear();
                     }
                 });
-                ui.add_enabled(
-                    self.settings_draft.exclude_enabled,
-                    egui::TextEdit::multiline(&mut self.settings_draft.exclude_patterns)
-                        .desired_rows(4)
-                        .desired_width(450.0)
-                        .hint_text("每行一条规则，例如: node_modules 或 *.tmp"),
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("exclude_patterns_scroll")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            self.settings_draft.exclude_enabled,
+                            egui::TextEdit::multiline(&mut self.settings_draft.exclude_patterns)
+                                .desired_rows(5)
+                                .desired_width(440.0)
+                                .hint_text("每行一条规则，例如: node_modules 或 *.tmp"),
+                        );
+                    });
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -1414,8 +1474,9 @@ fn render_synced_row(
 
                     ui.label(RichText::new(glyph).size(15.0).color(glyph_color));
 
+                    let muted_skip = Color32::from_rgb(148, 156, 168);
                     let name_rich = if !node.selected {
-                        RichText::new(&node.name).weak()
+                        RichText::new(&node.name).color(muted_skip)
                     } else if let Some(sc) = state_color {
                         if row_state == RowRunState::InProgress {
                             RichText::new(&node.name).color(sc).strong()
@@ -1438,36 +1499,42 @@ fn render_synced_row(
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(4.0);
-                        if node.is_dir {
-                            let all_sub_comp = node.all_direct_subdirs_compressed();
-                            let icon_color = if all_sub_comp {
-                                Color32::from_rgb(240, 175, 60)
-                            } else {
-                                Color32::from_rgb(120, 185, 245)
-                            };
-                            let tip = if all_sub_comp {
-                                "再次点击：取消该目录下所有直接子文件夹的 7z 压缩"
-                            } else {
-                                "一键将该目录下的所有直接子文件夹分别设为 7z 压缩"
-                            };
-                            let pack_children_btn = egui::Button::new(
-                                RichText::new(icon::ARCHIVE).size(14.0).color(icon_color),
-                            )
-                            .frame(false)
-                            .min_size(egui::vec2(22.0, 18.0));
-                            if ui
-                                .add_enabled(!ctx.locked, pack_children_btn)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                node.toggle_compress_direct_subdirs(ctx.source_root);
-                            }
-                        } else {
-                            ui.add_space(22.0);
-                        }
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(26.0, 20.0),
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                if node.is_dir {
+                                    let all_sub_comp = node.all_direct_subdirs_compressed();
+                                    let icon_color = if all_sub_comp {
+                                        Color32::from_rgb(240, 175, 60)
+                                    } else {
+                                        Color32::from_rgb(120, 185, 245)
+                                    };
+                                    let tip = if all_sub_comp {
+                                        "再次点击：取消该目录下所有直接子文件夹的压缩"
+                                    } else {
+                                        "一键将该目录下的所有直接子文件夹分别设为压缩"
+                                    };
+                                    let pack_children_btn = egui::Button::new(
+                                        RichText::new(icon::ARCHIVE).size(14.0).color(icon_color),
+                                    )
+                                    .frame(false)
+                                    .min_size(egui::vec2(22.0, 18.0));
+                                    if ui
+                                        .add_enabled(!ctx.locked, pack_children_btn)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        node.toggle_compress_direct_subdirs(ctx.source_root);
+                                    }
+                                } else {
+                                    ui.allocate_space(egui::vec2(26.0, 18.0));
+                                }
+                            },
+                        );
 
                         let (mode_label, mode_color) = if !node.selected {
-                            ("跳过".to_string(), Color32::GRAY)
+                            ("跳过".to_string(), muted_skip)
                         } else {
                             match row_state {
                                 RowRunState::InProgress => {
@@ -1504,8 +1571,14 @@ fn render_synced_row(
                                 }
                             }
                         };
-                        ui.label(RichText::new(mode_label).color(mode_color));
-                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(108.0, 20.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(mode_label).color(mode_color));
+                            },
+                        );
+                        ui.add_space(8.0);
 
                         let size_label = if node.is_dir {
                             if node.children_loaded && !node.compress {
@@ -1516,7 +1589,19 @@ fn render_synced_row(
                         } else {
                             format_bytes(node.size.unwrap_or(0))
                         };
-                        ui.label(RichText::new(size_label).weak());
+                        let size_color = match row_state {
+                            RowRunState::InProgress => Color32::from_rgb(235, 222, 185),
+                            RowRunState::Completed => Color32::from_rgb(185, 220, 195),
+                            RowRunState::Failed => Color32::from_rgb(235, 185, 185),
+                            RowRunState::Pending => Color32::from_rgb(150, 158, 170),
+                        };
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(74.0, 20.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(size_label).color(size_color));
+                            },
+                        );
                     });
 
                     name_label
@@ -1670,9 +1755,9 @@ fn render_synced_row(
 
     paint_table_row_bg(ui, bg_idx, row_resp.response.rect, current_row, row_state);
 
-    // Right-click context menu on directory rows
-    if node.is_dir && !ctx.locked {
-        row_resp.inner.context_menu(|ui| {
+    // Right-click context menu on rows
+    row_resp.inner.context_menu(|ui| {
+        if node.is_dir && !ctx.locked {
             if ui
                 .button(format!("{} 分别压缩所有直接子文件夹", icon::ARCHIVE))
                 .clicked()
@@ -1708,8 +1793,16 @@ fn render_synced_row(
                 node.set_selected_recursive(false);
                 ui.close_menu();
             }
-        });
-    }
+            ui.separator();
+        }
+        if ui
+            .button(format!("{} 在文件管理器中打开", icon::FOLDER_OPEN))
+            .clicked()
+        {
+            reveal_in_file_manager(&node.path);
+            ui.close_menu();
+        }
+    });
 
     // Only recurse when expanded AND not compressed
     if node.is_dir && node.expanded && !node.compress {
@@ -1723,6 +1816,41 @@ fn render_synced_row(
                 render_synced_row(ui, child, ctx, depth + 1, dest_probe_cache, row_idx);
             }
         }
+    }
+}
+
+fn format_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn reveal_in_file_manager(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = Command::new("xdg-open").arg(target).spawn();
     }
 }
 
