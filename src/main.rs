@@ -3,19 +3,24 @@
 mod app;
 mod config;
 mod engine;
+mod i18n;
 mod power;
 mod session;
 mod tree;
 
 use app::PackCopyApp;
+use config::AppConfig;
 use eframe::egui;
+use i18n::tr;
 use std::fs;
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    let initial_lang = AppConfig::load().effective_lang();
     let title = format!(
-        "PackCopy v{} — 选择性压缩拷贝工具",
-        env!("CARGO_PKG_VERSION")
+        "PackCopy v{} — {}",
+        env!("CARGO_PKG_VERSION"),
+        tr(initial_lang).window_subtitle
     );
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)

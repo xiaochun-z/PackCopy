@@ -1,6 +1,7 @@
 use crate::config::{
     is_seven_zip_available, matches_exclude_pattern, AppConfig, ConflictPolicy,
 };
+use crate::i18n::Lang;
 use crate::power::SleepInhibitor;
 use crate::tree::format_bytes;
 use serde::{Deserialize, Serialize};
@@ -81,10 +82,12 @@ pub fn execute_tasks<F>(
 {
     let _sleep_guard = SleepInhibitor::acquire();
     let repaint = Arc::new(repaint);
+    let lang = config.effective_lang();
 
-    let _ = tx.send(EngineEvent::Log(
-        "已开启防休眠保护，任务完成后自动恢复系统休眠设置。".to_string(),
-    ));
+    let _ = tx.send(EngineEvent::Log(match lang {
+        Lang::Zh => "已开启防休眠保护，任务完成后自动恢复系统休眠设置。".to_string(),
+        Lang::En => "Sleep inhibition active; normal sleep will resume when done.".to_string(),
+    }));
 
     let total_tasks = tasks.len();
     let total_bytes: u64 = tasks.iter().map(|t| t.estimated_bytes).sum();
@@ -107,11 +110,15 @@ pub fn execute_tasks<F>(
             break;
         }
 
-        let action_label = match task.kind {
-            TaskKind::CopyFile => format!("拷贝文件 {}", task.rel_display),
-            TaskKind::CopyDir => format!("系统拷贝目录 {}", task.rel_display),
-            TaskKind::Compress => format!("压缩 {}", task.rel_display),
-            TaskKind::CreateDir => format!("创建目录 {}", task.rel_display),
+        let action_label = match (lang, task.kind) {
+            (Lang::Zh, TaskKind::CopyFile) => format!("拷贝文件 {}", task.rel_display),
+            (Lang::Zh, TaskKind::CopyDir) => format!("系统拷贝目录 {}", task.rel_display),
+            (Lang::Zh, TaskKind::Compress) => format!("压缩 {}", task.rel_display),
+            (Lang::Zh, TaskKind::CreateDir) => format!("创建目录 {}", task.rel_display),
+            (Lang::En, TaskKind::CopyFile) => format!("Copy {}", task.rel_display),
+            (Lang::En, TaskKind::CopyDir) => format!("Copy Dir {}", task.rel_display),
+            (Lang::En, TaskKind::Compress) => format!("Pack {}", task.rel_display),
+            (Lang::En, TaskKind::CreateDir) => format!("Create Dir {}", task.rel_display),
         };
 
         let _ = tx.send(EngineEvent::TaskStarted {
@@ -129,7 +136,10 @@ pub fn execute_tasks<F>(
                 .any(|seg| !seg.is_empty() && matches_exclude_pattern(seg, &excludes))
         {
             skipped += 1;
-            let msg = format!("按排除规则跳过: {}", task.rel_display);
+            let msg = match lang {
+                Lang::Zh => format!("按排除规则跳过: {}", task.rel_display),
+                Lang::En => format!("Excluded: {}", task.rel_display),
+            };
             let _ = tx.send(EngineEvent::TaskFinished {
                 status: TaskResultStatus::Skipped,
                 source_rel: task.source_rel.clone(),
@@ -145,7 +155,10 @@ pub fn execute_tasks<F>(
             && config.conflict_policy == ConflictPolicy::Skip
         {
             skipped += 1;
-            let msg = format!("跳过已存在: {}", task.rel_display);
+            let msg = match lang {
+                Lang::Zh => format!("跳过已存在: {}", task.rel_display),
+                Lang::En => format!("Skipped existing: {}", task.rel_display),
+            };
             let _ = tx.send(EngineEvent::TaskFinished {
                 status: TaskResultStatus::Skipped,
                 source_rel: task.source_rel.clone(),

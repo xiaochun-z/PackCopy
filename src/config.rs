@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, LanguageSetting};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,6 +15,7 @@ pub enum ConflictPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: LanguageSetting,
     pub seven_zip_path: String,
     pub compression_level: u8,
     pub solid_archive: bool,
@@ -30,6 +32,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: LanguageSetting::Auto,
             seven_zip_path: detect_seven_zip().unwrap_or_else(|| default_seven_zip_name().to_string()),
             compression_level: 5,
             solid_archive: true,
@@ -116,6 +119,10 @@ pub fn config_file_path() -> Option<PathBuf> {
 }
 
 impl AppConfig {
+    pub fn effective_lang(&self) -> Lang {
+        self.language.resolve()
+    }
+
     pub fn active_exclude_patterns(&self) -> Vec<String> {
         if !self.exclude_enabled {
             return Vec::new();

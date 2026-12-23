@@ -1,5 +1,6 @@
 use crate::config::{detect_seven_zip, is_seven_zip_available, AppConfig, ConflictPolicy};
 use crate::engine::{execute_tasks, CopyTask, EngineEvent, TaskKind, TaskResultStatus};
+use crate::i18n::{tr, Lang, LanguageSetting};
 use crate::session::SavedSession;
 use crate::tree::{
     build_copy_plan, count_dest_entries, format_bytes, normalize_rel_path, scan_source_root,
@@ -158,6 +159,10 @@ impl PackCopyApp {
         app
     }
 
+    fn lang(&self) -> Lang {
+        self.config.effective_lang()
+    }
+
     fn save_current_session(&self, in_progress: bool, tasks: Vec<CopyTask>) {
         if self.source_path.trim().is_empty() {
             return;
@@ -174,9 +179,10 @@ impl PackCopyApp {
     }
 
     fn start_scan_source(&mut self, ctx: &egui::Context) {
+        let t = tr(self.lang());
         let trimmed = self.source_path.trim().to_string();
         if trimmed.is_empty() {
-            self.status_banner = Some(("请先选择源目录".to_string(), true));
+            self.status_banner = Some((t.err_select_source.to_string(), true));
             return;
         }
         if !self.scanned_source_path.is_empty()
@@ -191,7 +197,13 @@ impl PackCopyApp {
         let _ = self.config.save();
 
         self.scanning_source = true;
-        self.status_banner = Some((format!("正在扫描源目录: {trimmed} ..."), false));
+        self.status_banner = Some((
+            match self.lang() {
+                Lang::Zh => format!("正在扫描源目录: {trimmed} ..."),
+                Lang::En => format!("Scanning source folder: {trimmed} ..."),
+            },
+            false,
+        ));
 
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
@@ -225,21 +237,19 @@ impl PackCopyApp {
     }
 
     fn start_execution(&mut self, ctx: &egui::Context) {
+        let t = tr(self.lang());
         let src_trimmed = self.source_path.trim();
         let dest_trimmed = self.dest_path.trim();
         if dest_trimmed.is_empty() {
-            self.status_banner = Some(("请先选择目标目录".to_string(), true));
+            self.status_banner = Some((t.err_select_dest.to_string(), true));
             return;
         }
         if is_same_or_nested_dest(src_trimmed, dest_trimmed) {
-            self.status_banner = Some((
-                "目标目录不能是源目录本身或其子目录（会导致无限递归拷贝）。".to_string(),
-                true,
-            ));
+            self.status_banner = Some((t.err_nested_dest.to_string(), true));
             return;
         }
         if self.source_tree.is_empty() {
-            self.status_banner = Some(("源目录为空或尚未扫描".to_string(), true));
+            self.status_banner = Some((t.err_empty_source.to_string(), true));
             return;
         }
 
@@ -247,7 +257,7 @@ impl PackCopyApp {
         let dest_root = PathBuf::from(dest_trimmed);
         let tasks = build_copy_plan(&self.source_tree, &dest_root, self.active_archive_ext());
         if tasks.is_empty() {
-            self.status_banner = Some(("没有勾选任何需要拷贝或压缩的项目".to_string(), true));
+            self.status_banner = Some((t.err_nothing_selected.to_string(), true));
             return;
         }
 
@@ -255,6 +265,7 @@ impl PackCopyApp {
     }
 
     fn resume_saved_session(&mut self, ctx: &egui::Context) {
+        let t = tr(self.lang());
         let Some(session) = self.resumable_session.take() else {
             return;
         };
@@ -273,18 +284,25 @@ impl PackCopyApp {
             .collect();
 
         if remaining_tasks.is_empty() {
-            self.status_banner = Some(("上次会话中的所有任务均已完成。".to_string(), false));
+            self.status_banner = Some((t.msg_all_already_done.to_string(), false));
             self.save_current_session(false, Vec::new());
             return;
         }
 
         let skipped_before = session.saved_tasks.len().saturating_sub(remaining_tasks.len());
         if skipped_before > 0 {
-            self.logs.push(format!(
-                "断点续传：已直接跳过之前完成的 {} 项，剩余 {} 项。",
-                skipped_before,
-                remaining_tasks.len()
-            ));
+            self.logs.push(match self.lang() {
+                Lang::Zh => format!(
+                    "断点续传：已直接跳过之前完成的 {} 项，剩余 {} 项。",
+                    skipped_before,
+                    remaining_tasks.len()
+                ),
+                Lang::En => format!(
+                    "Resume: skipped {} previously completed items, {} remaining.",
+                    skipped_before,
+                    remaining_tasks.len()
+                ),
+            });
         }
 
         let mut resume_config = self.config.clone();
@@ -301,13 +319,13 @@ impl PackCopyApp {
         config: AppConfig,
         is_resume: bool,
     ) {
+        let lang = config.effective_lang();
+        let t = tr(lang);
         let needs_compress = tasks.iter().any(|t| t.kind == TaskKind::Compress);
         let has_7z = is_seven_zip_available(&config.seven_zip_path);
         self.seven_zip_ok = has_7z;
         if needs_compress && !has_7z {
-            self.logs.push(
-                "提示：未检测到 7z，本次压缩任务将自动使用内置 ZIP 格式打包。".to_string(),
-            );
+            self.logs.push(t.msg_zip_fallback_log.to_string());
         }
 
         self.resumable_session = None;
@@ -324,18 +342,26 @@ impl PackCopyApp {
         self.completed_tasks = 0;
         self.current_item_fraction = 0.0;
         self.current_task_label = if is_resume {
-            "正在续传上次未完成的任务...".to_string()
+            t.msg_resuming.to_string()
         } else {
-            "准备开始...".to_string()
+            t.msg_preparing.to_string()
         };
         self.current_task_detail.clear();
         self.status_banner = None;
-        self.logs.push(format!(
-            "=== {}：共 {} 项，目标目录 {} ===",
-            if is_resume { "断点续传" } else { "开始任务" },
-            tasks.len(),
-            self.dest_path.trim()
-        ));
+        self.logs.push(match lang {
+            Lang::Zh => format!(
+                "=== {}：共 {} 项，目标目录 {} ===",
+                if is_resume { "断点续传" } else { "开始任务" },
+                tasks.len(),
+                self.dest_path.trim()
+            ),
+            Lang::En => format!(
+                "=== {}: {} items -> {} ===",
+                if is_resume { "Resuming" } else { "Started" },
+                tasks.len(),
+                self.dest_path.trim()
+            ),
+        });
 
         let (tx, rx) = mpsc::channel();
         self.engine_rx = Some(rx);
@@ -370,10 +396,19 @@ impl PackCopyApp {
                         }
                         self.source_tree = nodes;
                         self.status_banner = Some((
-                            if restored_msg {
-                                format!("扫描完成（顶层 {count} 项），已自动恢复上次勾选状态。")
-                            } else {
-                                format!("扫描完成，顶层共 {count} 个项目。")
+                            match (self.lang(), restored_msg) {
+                                (Lang::Zh, true) => {
+                                    format!("扫描完成（顶层 {count} 项），已自动恢复上次勾选状态。")
+                                }
+                                (Lang::Zh, false) => {
+                                    format!("扫描完成，顶层共 {count} 个项目。")
+                                }
+                                (Lang::En, true) => {
+                                    format!("Scan complete ({count} top-level items); restored previous selection.")
+                                }
+                                (Lang::En, false) => {
+                                    format!("Scan complete ({count} top-level items).")
+                                }
                             },
                             false,
                         ));
@@ -397,11 +432,18 @@ impl PackCopyApp {
                         total_bytes,
                     } => {
                         self.total_tasks = total_tasks;
-                        self.logs.push(format!(
-                            "任务队列已启动：{} 项，预计数据量 {}",
-                            total_tasks,
-                            format_bytes(total_bytes)
-                        ));
+                        self.logs.push(match self.lang() {
+                            Lang::Zh => format!(
+                                "任务队列已启动：{} 项，预计数据量 {}",
+                                total_tasks,
+                                format_bytes(total_bytes)
+                            ),
+                            Lang::En => format!(
+                                "Task queue started: {} items ({})",
+                                total_tasks,
+                                format_bytes(total_bytes)
+                            ),
+                        });
                     }
                     EngineEvent::TaskStarted {
                         label,
@@ -464,14 +506,19 @@ impl PackCopyApp {
                         } else {
                             1.0
                         };
-                        let summary = if cancelled {
-                            format!(
+                        let summary = match (self.lang(), cancelled) {
+                            (Lang::Zh, true) => format!(
                                 "任务已取消：成功 {succeeded}，跳过 {skipped}，失败 {failed}（下次可点击续传）"
-                            )
-                        } else {
-                            format!(
+                            ),
+                            (Lang::Zh, false) => format!(
                                 "全部完成：成功 {succeeded}，跳过 {skipped}，失败 {failed}"
-                            )
+                            ),
+                            (Lang::En, true) => format!(
+                                "Cancelled: {succeeded} succeeded, {skipped} skipped, {failed} failed (can resume later)"
+                            ),
+                            (Lang::En, false) => format!(
+                                "Finished: {succeeded} succeeded, {skipped} skipped, {failed} failed"
+                            ),
                         };
                         self.current_task_label = summary.clone();
                         self.current_task_detail.clear();
@@ -514,6 +561,8 @@ impl PackCopyApp {
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let t = tr(lang);
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -529,7 +578,7 @@ impl PackCopyApp {
 
                 if !self.is_running {
                     let start_btn = egui::Button::new(
-                        RichText::new(format!("{} 开始拷贝 / 压缩", icon::PLAY))
+                        RichText::new(format!("{} {}", icon::PLAY, t.start_btn))
                             .strong()
                             .color(Color32::WHITE),
                     )
@@ -542,21 +591,21 @@ impl PackCopyApp {
                     }
                 } else {
                     let cancel_btn = egui::Button::new(
-                        RichText::new(format!("{} 取消任务", icon::STOP))
+                        RichText::new(format!("{} {}", icon::STOP, t.cancel_btn))
                             .strong()
                             .color(Color32::WHITE),
                     )
                     .fill(Color32::from_rgb(196, 56, 56));
                     if ui.add(cancel_btn).clicked() {
                         self.cancel_flag.store(true, Ordering::Relaxed);
-                        self.status_banner = Some(("正在取消当前任务...".to_string(), false));
+                        self.status_banner = Some((t.canceling_banner.to_string(), false));
                     }
                 }
 
                 if ui
                     .add_enabled(
                         !self.is_running,
-                        egui::Button::new(format!("{} 设置", icon::GEAR)),
+                        egui::Button::new(format!("{} {}", icon::GEAR, t.settings_btn)),
                     )
                     .clicked()
                 {
@@ -568,27 +617,48 @@ impl PackCopyApp {
 
                 ui.separator();
                 let comp_label = if self.seven_zip_ok { "7z" } else { "ZIP" };
-                ui.label(format!(
-                    "待原样拷贝: {} 项 | 待 {} 压缩: {} 项",
-                    summary.copy_items, comp_label, summary.compress_items
-                ));
+                let summary_text = match lang {
+                    Lang::Zh => format!(
+                        "{}: {} {} | 待 {} 压缩: {} {}",
+                        t.top_summary_copy,
+                        summary.copy_items,
+                        t.items_unit,
+                        comp_label,
+                        summary.compress_items,
+                        t.items_unit
+                    ),
+                    Lang::En => format!(
+                        "{}: {} | {} {}: {}",
+                        t.top_summary_copy,
+                        summary.copy_items,
+                        comp_label,
+                        t.top_summary_compress,
+                        summary.compress_items
+                    ),
+                };
+                ui.label(summary_text);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.seven_zip_ok {
-                        let level_text = format!(
-                            "7z 压缩率: mx={} {}",
-                            self.config.compression_level,
-                            if self.config.solid_archive {
-                                "固实"
-                            } else {
-                                "非固实"
+                        let solid = if self.config.solid_archive {
+                            t.solid_on
+                        } else {
+                            t.solid_off
+                        };
+                        let level_text = match lang {
+                            Lang::Zh => format!(
+                                "7z 压缩率: mx={} {}",
+                                self.config.compression_level, solid
+                            ),
+                            Lang::En => {
+                                format!("7z: mx={} {}", self.config.compression_level, solid)
                             }
-                        );
+                        };
                         ui.label(RichText::new(level_text).weak());
                     } else {
                         let level_text = format!(
-                            "内置 ZIP 回退: 等级 {}",
-                            self.config.compression_level
+                            "{} {}",
+                            t.zip_fallback_badge, self.config.compression_level
                         );
                         ui.label(
                             RichText::new(level_text).color(Color32::from_rgb(225, 175, 70)),
@@ -598,12 +668,13 @@ impl PackCopyApp {
                     let excludes = self.config.active_exclude_patterns();
                     if !excludes.is_empty() {
                         ui.separator();
-                        let tip = format!("已启用排除规则：\n{}", excludes.join("\n"));
-                        ui.label(
-                            RichText::new(format!("排除: {} 条", excludes.len()))
-                                .color(Color32::from_rgb(225, 175, 70)),
-                        )
-                        .on_hover_text(tip);
+                        let tip = format!("{}\n{}", t.exclude_tooltip_header, excludes.join("\n"));
+                        let badge = match lang {
+                            Lang::Zh => format!("{}: {} 条", t.exclude_badge, excludes.len()),
+                            Lang::En => format!("{}: {}", t.exclude_badge, excludes.len()),
+                        };
+                        ui.label(RichText::new(badge).color(Color32::from_rgb(225, 175, 70)))
+                            .on_hover_text(tip);
                     }
                 });
             });
@@ -612,20 +683,26 @@ impl PackCopyApp {
                 if !self.is_running {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let resume_btn = egui::Button::new(
-                            RichText::new(format!(
+                        let resume_text = match lang {
+                            Lang::Zh => format!(
                                 "{} 恢复上次未完成的任务（断点续传，共 {} 项，自动跳过已完成）",
                                 icon::ARROWS_CLOCKWISE,
                                 session.saved_tasks.len()
-                            ))
-                            .strong()
-                            .color(Color32::WHITE),
+                            ),
+                            Lang::En => format!(
+                                "{} Resume unfinished session ({} tasks, auto-skips completed)",
+                                icon::ARROWS_CLOCKWISE,
+                                session.saved_tasks.len()
+                            ),
+                        };
+                        let resume_btn = egui::Button::new(
+                            RichText::new(resume_text).strong().color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(35, 115, 195));
                         if ui.add(resume_btn).clicked() {
                             self.resume_saved_session(ctx);
                         }
-                        if ui.button("忽略").clicked() {
+                        if ui.button(t.ignore_btn).clicked() {
                             self.resumable_session = None;
                             self.completed_rel_paths.clear();
                             self.save_current_session(false, Vec::new());
@@ -648,6 +725,7 @@ impl PackCopyApp {
     }
 
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
+        let t = tr(self.lang());
         egui::TopBottomPanel::bottom("bottom_panel")
             .resizable(true)
             .min_height(130.0)
@@ -671,20 +749,22 @@ impl PackCopyApp {
                     .unwrap_or(self.last_elapsed_secs);
                 let elapsed_suffix = if self.total_tasks > 0 && (self.is_running || elapsed_secs > 0)
                 {
-                    format!(" — 已用时 {}", format_duration(elapsed_secs))
+                    format!(" — {} {}", t.elapsed_label, format_duration(elapsed_secs))
                 } else {
                     String::new()
                 };
 
                 ui.horizontal(|ui| {
-                    ui.label("总进度:");
+                    ui.label(t.total_progress_label);
                     ui.add(
                         egui::ProgressBar::new(total_frac)
                             .show_percentage()
                             .text(format!(
-                                "总进度: {} / {} 项 ({:.0}%){}",
+                                "{} {} / {} {} ({:.0}%){}",
+                                t.total_progress_label,
                                 self.completed_tasks,
                                 self.total_tasks,
+                                t.items_unit,
                                 total_frac * 100.0,
                                 elapsed_suffix
                             )),
@@ -694,7 +774,7 @@ impl PackCopyApp {
                 ui.add_space(3.0);
 
                 let item_text = if self.current_task_label.is_empty() {
-                    "空闲".to_string()
+                    t.idle_label.to_string()
                 } else if self.current_task_detail.is_empty() {
                     self.current_task_label.clone()
                 } else {
@@ -702,7 +782,7 @@ impl PackCopyApp {
                 };
 
                 ui.horizontal(|ui| {
-                    ui.label("当前项:");
+                    ui.label(t.current_item_label);
                     ui.add(
                         egui::ProgressBar::new(self.current_item_fraction)
                             .text(item_text)
@@ -714,8 +794,8 @@ impl PackCopyApp {
                 ui.separator();
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("执行日志").strong());
-                    if ui.small_button("清空日志").clicked() {
+                    ui.label(RichText::new(t.log_header).strong());
+                    if ui.small_button(t.clear_log_btn).clicked() {
                         self.logs.clear();
                     }
                 });
@@ -768,32 +848,34 @@ impl PackCopyApp {
             let row_left_w = ((content_w - divider_w) * 0.56).max(340.0);
             let row_right_w = (content_w - row_left_w - divider_w).max(240.0);
 
+            let lang = self.lang();
+            let t = tr(lang);
+
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(row_left_w, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(RichText::new("拷").strong());
+                        ui.label(RichText::new(t.col_copy).strong());
                         ui.add_space(4.0);
-                        ui.label(RichText::new("压").strong());
+                        ui.label(RichText::new(t.col_pack).strong());
                         ui.add_space(8.0);
-                        ui.label(RichText::new("源目录 (左)").strong());
+                        ui.label(RichText::new(t.col_source).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(4.0);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(26.0, 20.0),
                                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                                 |ui| {
-                                    ui.label(RichText::new("子压").strong()).on_hover_text(
-                                        "一键将该目录下所有直接子文件夹分别设为压缩",
-                                    );
+                                    ui.label(RichText::new(t.col_subpack).strong())
+                                        .on_hover_text(t.col_subpack_tip);
                                 },
                             );
                             ui.allocate_ui_with_layout(
                                 egui::vec2(108.0, 20.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(RichText::new("处理方式").strong());
+                                    ui.label(RichText::new(t.col_mode).strong());
                                 },
                             );
                             ui.add_space(8.0);
@@ -801,7 +883,7 @@ impl PackCopyApp {
                                 egui::vec2(74.0, 20.0),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(RichText::new("大小").strong());
+                                    ui.label(RichText::new(t.col_size).strong());
                                 },
                             );
                         });
@@ -814,10 +896,10 @@ impl PackCopyApp {
                     egui::vec2(row_right_w, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(RichText::new("目标结果 (右，与左侧同步对齐)").strong());
+                        ui.label(RichText::new(t.col_dest).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(4.0);
-                            ui.label(RichText::new("目标状态").strong());
+                            ui.label(RichText::new(t.col_dest_status).strong());
                         });
                     },
                 );
@@ -831,14 +913,12 @@ impl PackCopyApp {
                 .show(ui, |ui| {
                     if self.source_tree.is_empty() {
                         ui.add_space(20.0);
-                        ui.label(
-                            RichText::new("请选择源目录并点击「扫描」。\n左右两栏会自动 1:1 对齐并同步滚动；勾选「压」即可将该项打包为 .7z。")
-                                .weak(),
-                        );
+                        ui.label(RichText::new(t.empty_tree_hint).weak());
                     } else {
                         let source_root = PathBuf::from(self.source_path.trim());
                         let dest_root = PathBuf::from(self.dest_path.trim());
                         let row_ctx = RowRenderCtx {
+                            lang,
                             source_root: &source_root,
                             dest_root: &dest_root,
                             has_dest: !self.dest_path.trim().is_empty(),
@@ -871,11 +951,12 @@ impl PackCopyApp {
     }
 
     fn render_source_header(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let t = tr(self.lang());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("源目录 (左 -> 右)").strong());
+            ui.label(RichText::new(t.source_header).strong());
             if self.scanning_source {
                 ui.spinner();
-                ui.label("扫描中...");
+                ui.label(t.scanning_label);
             }
         });
 
@@ -885,13 +966,13 @@ impl PackCopyApp {
                 !self.is_running,
                 egui::TextEdit::singleline(&mut self.source_path)
                     .desired_width(edit_w)
-                    .hint_text(r"例如: D:\backup"),
+                    .hint_text(t.source_hint),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.start_scan_source(ctx);
             }
             if ui
-                .add_enabled(!self.is_running, egui::Button::new("浏览..."))
+                .add_enabled(!self.is_running, egui::Button::new(t.browse_btn))
                 .clicked()
             {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -902,7 +983,7 @@ impl PackCopyApp {
             if ui
                 .add_enabled(
                     !self.is_running && !self.scanning_source,
-                    egui::Button::new("扫描"),
+                    egui::Button::new(t.scan_btn),
                 )
                 .clicked()
             {
@@ -913,13 +994,16 @@ impl PackCopyApp {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             let enabled = !self.is_running && !self.source_tree.is_empty();
-            if ui.add_enabled(enabled, egui::Button::new("全选")).clicked() {
+            if ui
+                .add_enabled(enabled, egui::Button::new(t.select_all_btn))
+                .clicked()
+            {
                 for node in &mut self.source_tree {
                     node.set_selected_recursive(true);
                 }
             }
             if ui
-                .add_enabled(enabled, egui::Button::new("全不选"))
+                .add_enabled(enabled, egui::Button::new(t.deselect_all_btn))
                 .clicked()
             {
                 for node in &mut self.source_tree {
@@ -927,7 +1011,7 @@ impl PackCopyApp {
                 }
             }
             if ui
-                .add_enabled(enabled, egui::Button::new("顶层文件夹全压缩"))
+                .add_enabled(enabled, egui::Button::new(t.compress_top_dirs_btn))
                 .clicked()
             {
                 for node in &mut self.source_tree {
@@ -937,13 +1021,13 @@ impl PackCopyApp {
                 }
             }
             if ui
-                .add_enabled(enabled, egui::Button::new("取消全部压缩"))
+                .add_enabled(enabled, egui::Button::new(t.clear_compress_btn))
                 .clicked()
             {
                 clear_compress_recursive(&mut self.source_tree);
             }
             if ui
-                .add_enabled(enabled, egui::Button::new("全部折叠"))
+                .add_enabled(enabled, egui::Button::new(t.collapse_all_btn))
                 .clicked()
             {
                 set_expanded_recursive(&mut self.source_tree, false);
@@ -952,14 +1036,16 @@ impl PackCopyApp {
     }
 
     fn render_dest_header(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let t = tr(lang);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("目标目录 (右)").strong());
+            ui.label(RichText::new(t.dest_header).strong());
             if self.dest_entry_count > 0 {
-                ui.label(
-                    RichText::new(format!("（当前已有 {} 项）", self.dest_entry_count))
-                        .weak()
-                        .small(),
-                );
+                let text = match lang {
+                    Lang::Zh => format!("（当前已有 {} 项）", self.dest_entry_count),
+                    Lang::En => format!("({} existing)", self.dest_entry_count),
+                };
+                ui.label(RichText::new(text).weak().small());
             }
         });
 
@@ -969,13 +1055,13 @@ impl PackCopyApp {
                 !self.is_running,
                 egui::TextEdit::singleline(&mut self.dest_path)
                     .desired_width(edit_w)
-                    .hint_text(r"例如: E:\doc\backup"),
+                    .hint_text(t.dest_hint),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.refresh_dest();
             }
             if ui
-                .add_enabled(!self.is_running, egui::Button::new("浏览..."))
+                .add_enabled(!self.is_running, egui::Button::new(t.browse_btn))
                 .clicked()
             {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -983,17 +1069,13 @@ impl PackCopyApp {
                     self.refresh_dest();
                 }
             }
-            if ui.button("刷新").clicked() {
+            if ui.button(t.refresh_btn).clicked() {
                 self.refresh_dest();
             }
         });
 
         ui.add_space(2.0);
-        ui.label(
-            RichText::new("左侧展开/滚动时右侧自动同步；勾选压缩的文件夹折叠为单个 .7z")
-                .weak()
-                .small(),
-        );
+        ui.label(RichText::new(t.dest_sync_hint).weak().small());
     }
 
     fn render_settings_window(&mut self, ctx: &egui::Context) {
@@ -1001,8 +1083,9 @@ impl PackCopyApp {
             return;
         }
 
+        let t = tr(self.settings_draft.effective_lang());
         let mut open = self.show_settings;
-        egui::Window::new(format!("{} 设置", icon::GEAR))
+        egui::Window::new(format!("{} {}", icon::GEAR, t.settings_title))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1010,17 +1093,40 @@ impl PackCopyApp {
             .show(ctx, |ui| {
                 ui.set_min_width(480.0);
 
-                ui.label(RichText::new("7-Zip 可执行文件路径").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t.settings_lang_label).strong());
+                    ui.radio_value(
+                        &mut self.settings_draft.language,
+                        LanguageSetting::Auto,
+                        t.settings_lang_auto,
+                    );
+                    ui.radio_value(
+                        &mut self.settings_draft.language,
+                        LanguageSetting::En,
+                        "English",
+                    );
+                    ui.radio_value(
+                        &mut self.settings_draft.language,
+                        LanguageSetting::Zh,
+                        "简体中文",
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(RichText::new(t.settings_7z_label).strong());
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.settings_draft.seven_zip_path)
-                            .desired_width(310.0),
+                            .desired_width(300.0),
                     );
                     if resp.changed() {
                         self.draft_seven_zip_ok =
                             is_seven_zip_available(&self.settings_draft.seven_zip_path);
                     }
-                    if ui.button("浏览...").clicked() {
+                    if ui.button(t.browse_btn).clicked() {
                         if let Some(file) = rfd::FileDialog::new().pick_file() {
                             self.settings_draft.seven_zip_path =
                                 file.to_string_lossy().to_string();
@@ -1028,7 +1134,7 @@ impl PackCopyApp {
                                 is_seven_zip_available(&self.settings_draft.seven_zip_path);
                         }
                     }
-                    if ui.button("自动检测").clicked() {
+                    if ui.button(t.settings_detect_btn).clicked() {
                         if let Some(found) = detect_seven_zip() {
                             self.settings_draft.seven_zip_path = found;
                             self.draft_seven_zip_ok = true;
@@ -1040,88 +1146,77 @@ impl PackCopyApp {
 
                 if self.draft_seven_zip_ok {
                     ui.label(
-                        RichText::new(format!(
-                            "{} 已检测到可用的 7z 程序（将打包为 .7z）",
-                            icon::CHECK_CIRCLE
-                        ))
-                        .color(Color32::from_rgb(65, 175, 105)),
+                        RichText::new(format!("{} {}", icon::CHECK_CIRCLE, t.settings_7z_found))
+                            .color(Color32::from_rgb(65, 175, 105)),
                     );
                 } else {
                     ui.label(
                         RichText::new(format!(
-                            "{} 未找到 7z 程序，压缩时将自动回退为内置 ZIP (.zip)",
-                            icon::WARNING_CIRCLE
+                            "{} {}",
+                            icon::WARNING_CIRCLE,
+                            t.settings_7z_missing
                         ))
                         .color(Color32::from_rgb(225, 175, 70)),
                     );
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                ui.label(RichText::new("压缩参数").strong());
+                ui.label(RichText::new(t.settings_comp_header).strong());
                 ui.horizontal(|ui| {
-                    ui.label("压缩率 (mx):");
+                    ui.label(t.settings_level_label);
                     ui.add(
                         egui::Slider::new(&mut self.settings_draft.compression_level, 0..=9)
                             .integer(),
                     );
                     let desc = match self.settings_draft.compression_level {
-                        0 => "仅存储",
-                        1..=3 => "快速",
-                        4..=6 => "标准",
-                        7..=8 => "高压缩",
-                        _ => "极限压缩",
+                        0 => t.level_store,
+                        1..=3 => t.level_fast,
+                        4..=6 => t.level_normal,
+                        7..=8 => t.level_max,
+                        _ => t.level_ultra,
                     };
                     ui.label(RichText::new(desc).weak());
                 });
 
-                ui.checkbox(
-                    &mut self.settings_draft.solid_archive,
-                    "开启固实压缩 (-ms=on，大量小文件压缩率更高)",
-                );
-                ui.checkbox(
-                    &mut self.settings_draft.multithread,
-                    "开启多线程压缩 (-mmt=on)",
-                );
+                ui.checkbox(&mut self.settings_draft.solid_archive, t.settings_solid_cb);
+                ui.checkbox(&mut self.settings_draft.multithread, t.settings_mt_cb);
 
                 ui.horizontal(|ui| {
-                    ui.label("7z 内存上限 (%):");
+                    ui.label(t.settings_mem_label);
                     ui.add(
                         egui::Slider::new(&mut self.settings_draft.max_memory_percent, 10..=100)
                             .integer(),
                     );
                     let mem_desc = if self.settings_draft.max_memory_percent >= 100 {
-                        "不限制"
+                        t.settings_mem_unlimited
                     } else {
-                        "防止吃满系统内存"
+                        t.settings_mem_hint
                     };
                     ui.label(RichText::new(mem_desc).weak());
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label("额外 7z 参数:");
+                    ui.label(t.settings_extra_args_label);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings_draft.extra_args)
                             .desired_width(300.0)
-                            .hint_text("可选，例如: -md=64m"),
+                            .hint_text(t.settings_extra_args_hint),
                     );
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                ui.label(RichText::new("全局排除规则（拷贝与压缩通用）").strong());
-                ui.checkbox(
-                    &mut self.settings_draft.exclude_enabled,
-                    "启用排除规则（跳过匹配的目录与文件）",
-                );
+                ui.label(RichText::new(t.settings_exclude_header).strong());
+                ui.checkbox(&mut self.settings_draft.exclude_enabled, t.settings_exclude_cb);
                 ui.horizontal_wrapped(|ui| {
                     let presets: &[(&str, &[&str])] = &[
                         (
-                            "+ 前端/JS",
+                            t.preset_frontend,
                             &["node_modules", ".next", ".nuxt", "dist", ".vite", ".turbo"],
                         ),
                         ("+ Rust", &["target"]),
@@ -1140,7 +1235,7 @@ impl PackCopyApp {
                             &["build", "cmake-build-*", "CMakeFiles", "*.o", "*.obj"],
                         ),
                         (
-                            "+ 系统/IDE",
+                            t.preset_system,
                             &[
                                 "$RECYCLE.BIN",
                                 "System Volume Information",
@@ -1151,55 +1246,62 @@ impl PackCopyApp {
                         ),
                     ];
                     for (label, items) in presets {
-                        let tip = format!("追加排除：\n{}", items.join(", "));
+                        let tip = format!("{}\n{}", t.settings_exclude_tip_prefix, items.join(", "));
                         if ui.small_button(*label).on_hover_text(tip).clicked() {
                             append_exclude_preset(&mut self.settings_draft, items);
                         }
                     }
-                    if ui.small_button("清空").clicked() {
+                    if ui.small_button(t.settings_exclude_clear).clicked() {
                         self.settings_draft.exclude_patterns.clear();
                     }
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("exclude_patterns_scroll")
-                    .max_height(110.0)
+                    .max_height(100.0)
                     .show(ui, |ui| {
                         ui.add_enabled(
                             self.settings_draft.exclude_enabled,
                             egui::TextEdit::multiline(&mut self.settings_draft.exclude_patterns)
                                 .desired_rows(5)
                                 .desired_width(440.0)
-                                .hint_text("每行一条规则，例如: node_modules 或 *.tmp"),
+                                .hint_text(t.settings_exclude_hint),
                         );
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
 
-                ui.label(RichText::new("目标文件已存在时").strong());
+                ui.label(RichText::new(t.settings_conflict_header).strong());
                 ui.horizontal(|ui| {
                     ui.radio_value(
                         &mut self.settings_draft.conflict_policy,
                         ConflictPolicy::Skip,
-                        "跳过（推荐，支持断点续传）",
+                        t.settings_conflict_skip,
                     );
                     ui.radio_value(
                         &mut self.settings_draft.conflict_policy,
                         ConflictPolicy::Overwrite,
-                        "覆盖",
+                        t.settings_conflict_overwrite,
                     );
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button("保存设置").clicked() {
+                    if ui.button(t.settings_save_btn).clicked() {
                         self.config = self.settings_draft.clone();
                         self.seven_zip_ok = is_seven_zip_available(&self.config.seven_zip_path);
                         self.dest_probe_cache.clear();
+                        let new_t = tr(self.lang());
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                            "PackCopy v{} — {}",
+                            env!("CARGO_PKG_VERSION"),
+                            new_t.window_subtitle
+                        )));
                         match self.config.save() {
                             Ok(()) => {
-                                self.status_banner = Some(("设置已保存。".to_string(), false));
+                                self.status_banner =
+                                    Some((new_t.settings_saved_banner.to_string(), false));
                             }
                             Err(e) => {
                                 self.status_banner = Some((e, true));
@@ -1207,7 +1309,7 @@ impl PackCopyApp {
                         }
                         self.show_settings = false;
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(t.settings_cancel_btn).clicked() {
                         self.show_settings = false;
                     }
                 });
@@ -1343,6 +1445,7 @@ fn paint_v_divider(ui: &mut egui::Ui, width: f32, height: f32) {
 }
 
 struct RowRenderCtx<'a> {
+    lang: Lang,
     source_root: &'a Path,
     dest_root: &'a Path,
     has_dest: bool,
@@ -1371,6 +1474,7 @@ fn render_synced_row(
         node.expanded = false;
     }
 
+    let t = tr(ctx.lang);
     let node_key = normalize_rel_path(&node.rel_path);
     let is_direct_active = ctx.current_rel == Some(node_key.as_str());
     let row_state = compute_row_state(
@@ -1382,6 +1486,7 @@ fn render_synced_row(
     let done_green = Color32::from_rgb(76, 210, 120);
     let active_amber = Color32::from_rgb(245, 195, 75);
     let fail_red = Color32::from_rgb(235, 95, 95);
+    let muted_skip = Color32::from_rgb(148, 156, 168);
     let state_color = match row_state {
         RowRunState::InProgress => Some(active_amber),
         RowRunState::Completed => Some(done_green),
@@ -1474,7 +1579,6 @@ fn render_synced_row(
 
                     ui.label(RichText::new(glyph).size(15.0).color(glyph_color));
 
-                    let muted_skip = Color32::from_rgb(148, 156, 168);
                     let name_rich = if !node.selected {
                         RichText::new(&node.name).color(muted_skip)
                     } else if let Some(sc) = state_color {
@@ -1511,9 +1615,9 @@ fn render_synced_row(
                                         Color32::from_rgb(120, 185, 245)
                                     };
                                     let tip = if all_sub_comp {
-                                        "再次点击：取消该目录下所有直接子文件夹的压缩"
+                                        t.subpack_tip_on
                                     } else {
-                                        "一键将该目录下的所有直接子文件夹分别设为压缩"
+                                        t.subpack_tip_off
                                     };
                                     let pack_children_btn = egui::Button::new(
                                         RichText::new(icon::ARCHIVE).size(14.0).color(icon_color),
@@ -1534,39 +1638,45 @@ fn render_synced_row(
                         );
 
                         let (mode_label, mode_color) = if !node.selected {
-                            ("跳过".to_string(), muted_skip)
+                            (t.skip_label.to_string(), muted_skip)
                         } else {
                             match row_state {
                                 RowRunState::InProgress => {
                                     let text = if is_direct_active {
                                         format!(
-                                            "{} 进行中 {}%",
+                                            "{} {} {}%",
                                             icon::ARROWS_CLOCKWISE,
+                                            t.in_progress_label,
                                             ctx.active_pct
                                         )
                                     } else {
-                                        format!("{} 进行中", icon::ARROWS_CLOCKWISE)
+                                        format!("{} {}", icon::ARROWS_CLOCKWISE, t.in_progress_label)
                                     };
                                     (text, active_amber)
                                 }
-                                RowRunState::Completed => {
-                                    (format!("{} 已完成", icon::CHECK_CIRCLE), done_green)
-                                }
+                                RowRunState::Completed => (
+                                    format!("{} {}", icon::CHECK_CIRCLE, t.completed_label),
+                                    done_green,
+                                ),
                                 RowRunState::Failed => {
-                                    (format!("{} 失败", icon::X_CIRCLE), fail_red)
+                                    (format!("{} {}", icon::X_CIRCLE, t.failed_label), fail_red)
                                 }
                                 RowRunState::Pending => {
                                     if node.compress {
                                         (
-                                            if ctx.archive_ext == "7z" {
-                                                "7z 压缩".to_string()
-                                            } else {
-                                                "ZIP 压缩".to_string()
+                                            match (ctx.lang, ctx.archive_ext) {
+                                                (Lang::Zh, "7z") => "7z 压缩".to_string(),
+                                                (Lang::Zh, _) => "ZIP 压缩".to_string(),
+                                                (Lang::En, "7z") => "7z Pack".to_string(),
+                                                (Lang::En, _) => "ZIP Pack".to_string(),
                                             },
                                             Color32::from_rgb(77, 163, 245),
                                         )
                                     } else {
-                                        ("原样拷贝".to_string(), Color32::from_rgb(80, 185, 115))
+                                        (
+                                            t.plain_copy_label.to_string(),
+                                            Color32::from_rgb(80, 185, 115),
+                                        )
                                     }
                                 }
                             }
@@ -1582,9 +1692,9 @@ fn render_synced_row(
 
                         let size_label = if node.is_dir {
                             if node.children_loaded && !node.compress {
-                                format!("{} 项", node.children.len())
+                                format!("{} {}", node.children.len(), t.items_unit)
                             } else {
-                                "文件夹".to_string()
+                                t.folder_label.to_string()
                             }
                         } else {
                             format_bytes(node.size.unwrap_or(0))
@@ -1619,7 +1729,7 @@ fn render_synced_row(
                 ui.add_space(depth as f32 * 16.0 + 4.0);
 
                 if !node.selected {
-                    ui.label(RichText::new("— （不拷贝）").weak());
+                    ui.label(RichText::new(t.not_copied_label).color(muted_skip));
                 } else {
                     let target_name = if node.compress {
                         format!("{}.{}", node.name, ctx.archive_ext)
@@ -1681,9 +1791,9 @@ fn render_synced_row(
                             RowRunState::InProgress => {
                                 let label = if is_direct_active {
                                     let verb = if ctx.current_is_comp {
-                                        "压缩中"
+                                        t.compressing_verb
                                     } else {
-                                        "拷贝中"
+                                        t.copying_verb
                                     };
                                     format!(
                                         "{} {} {}%",
@@ -1692,7 +1802,7 @@ fn render_synced_row(
                                         ctx.active_pct
                                     )
                                 } else {
-                                    format!("{} 进行中...", icon::ARROWS_CLOCKWISE)
+                                    format!("{} {}...", icon::ARROWS_CLOCKWISE, t.in_progress_label)
                                 };
                                 ui.label(RichText::new(label).color(active_amber).strong());
                             }
@@ -1700,45 +1810,50 @@ fn render_synced_row(
                                 let done_text = match probe {
                                     DestProbe::ExistsFile(sz) => {
                                         format!(
-                                            "{} 已完成 ({})",
+                                            "{} {} ({})",
                                             icon::CHECK_CIRCLE,
+                                            t.completed_label,
                                             format_bytes(sz)
                                         )
                                     }
-                                    _ => format!("{} 已完成", icon::CHECK_CIRCLE),
+                                    _ => format!("{} {}", icon::CHECK_CIRCLE, t.completed_label),
                                 };
                                 ui.label(RichText::new(done_text).color(done_green));
                             }
                             RowRunState::Failed => {
                                 ui.label(
-                                    RichText::new(format!("{} 失败", icon::X_CIRCLE))
+                                    RichText::new(format!("{} {}", icon::X_CIRCLE, t.failed_label))
                                         .color(fail_red),
                                 );
                             }
                             RowRunState::Pending => match probe {
                                 DestProbe::ExistsFile(sz) => {
                                     ui.label(
-                                        RichText::new(format!("已存在 ({})", format_bytes(sz)))
-                                            .color(Color32::from_rgb(225, 175, 70)),
+                                        RichText::new(format!(
+                                            "{} ({})",
+                                            t.exists_label,
+                                            format_bytes(sz)
+                                        ))
+                                        .color(Color32::from_rgb(225, 175, 70)),
                                     );
                                 }
                                 DestProbe::ExistsDir => {
                                     ui.label(
-                                        RichText::new("已存在")
+                                        RichText::new(t.exists_label)
                                             .color(Color32::from_rgb(225, 175, 70)),
                                     );
                                 }
                                 DestProbe::Missing => {
                                     if node.compress {
                                         ui.label(
-                                            RichText::new("待压缩")
+                                            RichText::new(t.pending_compress_label)
                                                 .color(Color32::from_rgb(95, 165, 235)),
                                         );
                                     } else if node.is_dir {
-                                        ui.label(RichText::new("待同步").weak());
+                                        ui.label(RichText::new(t.pending_sync_label).weak());
                                     } else {
                                         ui.label(
-                                            RichText::new("待拷贝")
+                                            RichText::new(t.pending_copy_label)
                                                 .color(Color32::from_rgb(110, 190, 130)),
                                         );
                                     }
@@ -1759,14 +1874,14 @@ fn render_synced_row(
     row_resp.inner.context_menu(|ui| {
         if node.is_dir && !ctx.locked {
             if ui
-                .button(format!("{} 分别压缩所有直接子文件夹", icon::ARCHIVE))
+                .button(format!("{} {}", icon::ARCHIVE, t.menu_compress_subdirs))
                 .clicked()
             {
                 node.compress_direct_subdirs(ctx.source_root);
                 ui.close_menu();
             }
             if ui
-                .button(format!("{} 取消所有子项压缩", icon::X_CIRCLE))
+                .button(format!("{} {}", icon::X_CIRCLE, t.menu_clear_sub_compress))
                 .clicked()
             {
                 node.clear_children_compress();
@@ -1774,8 +1889,9 @@ fn render_synced_row(
             }
             if ui
                 .button(format!(
-                    "{} 压缩此文件夹本身 ({}.{})",
+                    "{} {} ({}.{})",
                     icon::FILE_ZIP,
+                    t.menu_compress_self,
                     node.name,
                     ctx.archive_ext
                 ))
@@ -1785,18 +1901,18 @@ fn render_synced_row(
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("全选此目录及子项").clicked() {
+            if ui.button(t.menu_select_dir).clicked() {
                 node.set_selected_recursive(true);
                 ui.close_menu();
             }
-            if ui.button("取消选择此目录及子项").clicked() {
+            if ui.button(t.menu_deselect_dir).clicked() {
                 node.set_selected_recursive(false);
                 ui.close_menu();
             }
             ui.separator();
         }
         if ui
-            .button(format!("{} 在文件管理器中打开", icon::FOLDER_OPEN))
+            .button(format!("{} {}", icon::FOLDER_OPEN, t.menu_reveal))
             .clicked()
         {
             reveal_in_file_manager(&node.path);
@@ -1809,7 +1925,7 @@ fn render_synced_row(
         if node.children.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space((depth + 1) as f32 * 16.0 + 62.0);
-                ui.label(RichText::new("（空目录或无权限访问）").weak().small());
+                ui.label(RichText::new(t.empty_dir_hint).weak().small());
             });
         } else {
             for child in &mut node.children {
