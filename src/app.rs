@@ -1585,6 +1585,7 @@ fn render_synced_row(
 
                     ui.label(RichText::new(glyph).size(15.0).color(glyph_color));
 
+                    let normal_text = Color32::from_rgb(216, 222, 232);
                     let name_rich = if !node.selected {
                         RichText::new(&node.name).color(muted_skip)
                     } else if let Some(sc) = state_color {
@@ -1596,7 +1597,7 @@ fn render_synced_row(
                     } else if node.compress {
                         RichText::new(&node.name).color(Color32::from_rgb(77, 163, 245))
                     } else {
-                        RichText::new(&node.name)
+                        RichText::new(&node.name).color(normal_text)
                     };
                     let name_label =
                         ui.add(egui::Label::new(name_rich).sense(egui::Sense::click()));
@@ -1789,7 +1790,7 @@ fn render_synced_row(
                     } else if node.compress {
                         RichText::new(&target_name).color(Color32::from_rgb(77, 163, 245))
                     } else {
-                        RichText::new(&target_name)
+                        RichText::new(&target_name).color(Color32::from_rgb(216, 222, 232))
                     };
                     ui.label(name_rich);
 
@@ -1864,7 +1865,10 @@ fn render_synced_row(
                                                 .color(Color32::from_rgb(95, 165, 235)),
                                         );
                                     } else if node.is_dir {
-                                        ui.label(RichText::new(t.pending_sync_label).weak());
+                                        ui.label(
+                                            RichText::new(t.pending_sync_label)
+                                                .color(Color32::from_rgb(140, 185, 175)),
+                                        );
                                     } else {
                                         ui.label(
                                             RichText::new(t.pending_copy_label)
