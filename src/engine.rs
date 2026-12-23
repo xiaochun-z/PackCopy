@@ -57,6 +57,7 @@ pub enum EngineEvent {
     TaskProgress {
         item_fraction: f32,
         detail: String,
+        active_sub_rel: Option<String>,
     },
     TaskFinished {
         status: TaskResultStatus,
@@ -233,6 +234,7 @@ where
         cmd.arg(&task.source)
             .arg(&task.dest)
             .arg("/E")
+            .arg("/FP")
             .arg("/R:1")
             .arg("/W:2")
             .arg("/NJH")
@@ -266,38 +268,81 @@ where
         let stderr = child.stderr.take();
 
         let lang = config.effective_lang();
+        let src_prefix_norm = task
+            .source
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase();
+        let task_source_rel = task.source_rel.clone();
         let tx_prog = tx.clone();
         let repaint_prog = Arc::clone(repaint);
         let stdout_handle = thread::spawn(move || {
             let Some(mut out) = stdout else { return };
             let mut buf = [0u8; 512];
-            let mut accum: Vec<u8> = Vec::with_capacity(1024);
+            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
             let mut last_emit = Instant::now();
+            let mut last_pct: u32 = 0;
+            let mut current_sub: Option<String> = None;
 
             while let Ok(n) = out.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                accum.extend_from_slice(&buf[..n]);
-
-                if last_emit.elapsed() >= Duration::from_millis(80) {
-                    if let Some(pct) = extract_latest_percent(&accum) {
-                        let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                        let detail = match lang {
-                            Lang::Zh => format!("robocopy 当前文件 {}%", pct),
-                            Lang::En => format!("robocopy current file {}%", pct),
-                        };
-                        let _ = tx_prog.send(EngineEvent::TaskProgress {
-                            item_fraction: frac,
-                            detail,
-                        });
-                        repaint_prog();
-                        last_emit = Instant::now();
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if !line_buf.is_empty() {
+                            if let Some(pct) = extract_latest_percent(&line_buf) {
+                                last_pct = pct;
+                                if last_emit.elapsed() >= Duration::from_millis(80) {
+                                    let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                                    let detail = match lang {
+                                        Lang::Zh => format!("robocopy 当前文件 {}%", pct),
+                                        Lang::En => format!("robocopy current file {}%", pct),
+                                    };
+                                    let _ = tx_prog.send(EngineEvent::TaskProgress {
+                                        item_fraction: frac,
+                                        detail,
+                                        active_sub_rel: current_sub.clone(),
+                                    });
+                                    repaint_prog();
+                                    last_emit = Instant::now();
+                                }
+                            } else {
+                                let decoded = decode_windows_oem(&line_buf);
+                                if let Some(sub_rel) = extract_robocopy_sub_rel(
+                                    &decoded,
+                                    &src_prefix_norm,
+                                    &task_source_rel,
+                                ) {
+                                    if current_sub.as_deref() != Some(sub_rel.as_str()) {
+                                        current_sub = Some(sub_rel);
+                                        if last_emit.elapsed() >= Duration::from_millis(60) {
+                                            let detail = match lang {
+                                                Lang::Zh => {
+                                                    format!("robocopy 当前文件 {}%", last_pct)
+                                                }
+                                                Lang::En => {
+                                                    format!("robocopy current file {}%", last_pct)
+                                                }
+                                            };
+                                            let _ = tx_prog.send(EngineEvent::TaskProgress {
+                                                item_fraction: (last_pct as f32 / 100.0)
+                                                    .clamp(0.0, 1.0),
+                                                detail,
+                                                active_sub_rel: current_sub.clone(),
+                                            });
+                                            repaint_prog();
+                                            last_emit = Instant::now();
+                                        }
+                                    }
+                                }
+                            }
+                            line_buf.clear();
+                        }
+                    } else if line_buf.len() < 2048 {
+                        line_buf.push(b);
                     }
-                }
-                if accum.len() > 512 {
-                    let drop_n = accum.len() - 64;
-                    accum.drain(..drop_n);
                 }
             }
         });
@@ -368,7 +413,7 @@ where
 
         let (tool_name, mut cmd) = if has_rsync {
             let mut c = Command::new("rsync");
-            c.arg("-a");
+            c.arg("-av");
             if config.conflict_policy == ConflictPolicy::Overwrite {
                 c.arg("--ignore-times");
             }
@@ -394,13 +439,49 @@ where
             ("cp", c)
         };
 
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动系统 {tool_name} 失败: {e}"))?;
 
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let tx_prog = tx.clone();
+        let repaint_prog = Arc::clone(repaint);
+        let task_source_rel = task.source_rel.clone();
+        let tool_label = tool_name.to_string();
+        let stdout_handle = thread::spawn(move || {
+            let Some(out) = stdout else { return };
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(out);
+            let mut last_emit = Instant::now();
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim().trim_end_matches('/');
+                if trimmed.is_empty()
+                    || trimmed.starts_with("sending ")
+                    || trimmed.starts_with("building ")
+                    || trimmed.starts_with("sent ")
+                    || trimmed.starts_with("total size ")
+                {
+                    continue;
+                }
+                let sub_rel = if task_source_rel.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    format!("{task_source_rel}/{trimmed}")
+                };
+                if last_emit.elapsed() >= Duration::from_millis(80) {
+                    let _ = tx_prog.send(EngineEvent::TaskProgress {
+                        item_fraction: 0.5,
+                        detail: format!("{tool_label}: {trimmed}"),
+                        active_sub_rel: Some(sub_rel),
+                    });
+                    repaint_prog();
+                    last_emit = Instant::now();
+                }
+            }
+        });
         let stderr_handle = thread::spawn(move || {
             let mut err_text = String::new();
             if let Some(mut err) = stderr {
@@ -412,6 +493,7 @@ where
         let _ = tx.send(EngineEvent::TaskProgress {
             item_fraction: 0.5,
             detail: format!("系统 {tool_name} 拷贝中..."),
+            active_sub_rel: None,
         });
         repaint();
 
@@ -419,6 +501,7 @@ where
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err("已取消".to_string());
             }
@@ -427,11 +510,14 @@ where
                 Ok(None) => thread::sleep(Duration::from_millis(60)),
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
                     return Err(format!("等待 {tool_name} 进程出错: {e}"));
                 }
             }
         };
+
+        let _ = stdout_handle.join();
 
         let err_output = stderr_handle.join().unwrap_or_default();
         if !exit_status.success() {
@@ -598,6 +684,7 @@ where
             let _ = tx.send(EngineEvent::TaskProgress {
                 item_fraction: frac,
                 detail,
+                active_sub_rel: None,
             });
             repaint();
             last_emit = Instant::now();
@@ -724,6 +811,7 @@ where
                     let _ = tx_prog.send(EngineEvent::TaskProgress {
                         item_fraction: frac,
                         detail: format!("7z 压缩中 {}%", pct),
+                        active_sub_rel: None,
                     });
                     repaint_prog();
                 }
@@ -895,6 +983,7 @@ where
     let _ = tx.send(EngineEvent::TaskProgress {
         item_fraction: 0.0,
         detail: format!("ZIP 压缩中 0% (0 B / {})", format_bytes(total_bytes)),
+        active_sub_rel: None,
     });
     repaint();
 
@@ -955,6 +1044,7 @@ where
                         format_bytes(processed_bytes),
                         format_bytes(total_bytes)
                     ),
+                    active_sub_rel: None,
                 });
                 repaint();
                 last_emit = Instant::now();
@@ -1035,6 +1125,71 @@ fn collect_zip_entries(
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             out.push((path, rel, len));
         }
+    }
+}
+
+#[cfg(windows)]
+fn decode_windows_oem(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    const CP_OEMCP: u32 = 1;
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            mb_str: *const u8,
+            mb_len: i32,
+            wc_str: *mut u16,
+            wc_len: i32,
+        ) -> i32;
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
+}
+
+#[cfg(windows)]
+fn extract_robocopy_sub_rel(
+    line: &str,
+    src_prefix_lower: &str,
+    task_source_rel: &str,
+) -> Option<String> {
+    let norm = line.replace('\\', "/");
+    let lower = norm.to_lowercase();
+    let idx = lower.find(src_prefix_lower)?;
+    let after = &norm[idx + src_prefix_lower.len()..];
+    let rel = after.trim().trim_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    if task_source_rel.is_empty() {
+        Some(rel.to_string())
+    } else {
+        Some(format!("{task_source_rel}/{rel}"))
     }
 }
 

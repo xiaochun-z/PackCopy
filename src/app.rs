@@ -73,6 +73,8 @@ pub struct PackCopyApp {
     current_task_detail: String,
     current_item_fraction: f32,
     current_source_rel: Option<String>,
+    current_sub_rel: Option<String>,
+    in_run_done_subdirs: HashSet<String>,
     current_task_kind: Option<TaskKind>,
     run_started_at: Option<Instant>,
     last_elapsed_secs: u64,
@@ -140,6 +142,8 @@ impl PackCopyApp {
             current_task_detail: String::new(),
             current_item_fraction: 0.0,
             current_source_rel: None,
+            current_sub_rel: None,
+            in_run_done_subdirs: HashSet::new(),
             current_task_kind: None,
             run_started_at: None,
             last_elapsed_secs: 0,
@@ -331,6 +335,8 @@ impl PackCopyApp {
         self.resumable_session = None;
         self.failed_rel_paths.clear();
         self.current_source_rel = None;
+        self.current_sub_rel = None;
+        self.in_run_done_subdirs.clear();
         self.active_tasks_snapshot = full_snapshot.clone();
         self.save_current_session(true, full_snapshot);
 
@@ -458,20 +464,54 @@ impl PackCopyApp {
                         } else {
                             Some(source_rel)
                         };
+                        self.current_sub_rel = None;
+                        self.in_run_done_subdirs.clear();
                         self.current_task_kind = Some(kind);
                     }
                     EngineEvent::TaskProgress {
                         item_fraction,
                         detail,
+                        active_sub_rel,
                     } => {
                         self.current_item_fraction = item_fraction;
                         self.current_task_detail = detail;
+                        if let Some(new_sub) = active_sub_rel {
+                            // If robocopy/rsync moved to a new sibling subdir under current_source_rel,
+                            // mark the previous sibling subdir as completed in-run!
+                            if let (Some(parent), Some(prev_sub)) =
+                                (self.current_source_rel.as_deref(), self.current_sub_rel.as_deref())
+                            {
+                                if let (Some(prev_child), Some(new_child)) = (
+                                    first_child_under(parent, prev_sub),
+                                    first_child_under(parent, &new_sub),
+                                ) {
+                                    if prev_child != new_child {
+                                        self.in_run_done_subdirs.insert(prev_child);
+                                        self.logs.push(match self.lang() {
+                                            Lang::Zh => format!("  ↳ 拷贝子目录: {new_child}"),
+                                            Lang::En => format!("  ↳ Copying subfolder: {new_child}"),
+                                        });
+                                        need_refresh_dest = true;
+                                    }
+                                }
+                            } else if let Some(parent) = self.current_source_rel.as_deref() {
+                                if let Some(first_child) = first_child_under(parent, &new_sub) {
+                                    self.logs.push(match self.lang() {
+                                        Lang::Zh => format!("  ↳ 拷贝子目录: {first_child}"),
+                                        Lang::En => format!("  ↳ Copying subfolder: {first_child}"),
+                                    });
+                                }
+                            }
+                            self.current_sub_rel = Some(new_sub);
+                        }
                     }
                     EngineEvent::TaskFinished { status, source_rel } => {
                         self.completed_tasks += 1;
                         self.current_item_fraction = 1.0;
                         if self.current_source_rel.as_deref() == Some(source_rel.as_str()) {
                             self.current_source_rel = None;
+                            self.current_sub_rel = None;
+                            self.in_run_done_subdirs.clear();
                         }
                         if matches!(
                             status,
@@ -501,6 +541,8 @@ impl PackCopyApp {
                             self.last_elapsed_secs = started.elapsed().as_secs();
                         }
                         self.current_source_rel = None;
+                        self.current_sub_rel = None;
+                        self.in_run_done_subdirs.clear();
                         self.current_task_kind = None;
                         self.current_item_fraction = if cancelled {
                             self.current_item_fraction
@@ -808,7 +850,7 @@ impl PackCopyApp {
 
                 egui::ScrollArea::vertical()
                     .id_salt("log_scroll")
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -934,8 +976,10 @@ impl PackCopyApp {
                             divider_w,
                             right_w: row_right_w,
                             completed_rel_paths: &self.completed_rel_paths,
+                            in_run_done_subdirs: &self.in_run_done_subdirs,
                             failed_rel_paths: &self.failed_rel_paths,
                             current_rel: self.current_source_rel.as_deref(),
+                            current_sub_rel: self.current_sub_rel.as_deref(),
                             current_task_kind: self.current_task_kind,
                             active_pct: (self.current_item_fraction * 100.0).round() as u32,
                         };
@@ -1387,11 +1431,43 @@ fn paint_table_row_bg(
     }
 }
 
+fn first_child_under(parent: &str, path: &str) -> Option<String> {
+    let prefix = format!("{parent}/");
+    let rest = path.strip_prefix(&prefix)?;
+    let first = rest.split('/').next()?;
+    if first.is_empty() {
+        None
+    } else {
+        Some(format!("{parent}/{first}"))
+    }
+}
+
+fn has_ancestor_in(key: &str, set: &HashSet<String>) -> bool {
+    let mut cur = key;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if set.contains(parent) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn is_path_prefix_of(prefix: &str, full: &str) -> bool {
+    full == prefix
+        || full
+            .strip_prefix(prefix)
+            .map(|rest| rest.starts_with('/'))
+            .unwrap_or(false)
+}
+
 fn compute_row_state(
     node: &FileNode,
     completed_rel_paths: &HashSet<String>,
+    in_run_done_subdirs: &HashSet<String>,
     failed_rel_paths: &HashSet<String>,
     current_rel: Option<&str>,
+    current_sub_rel: Option<&str>,
 ) -> RowRunState {
     if !node.selected {
         return RowRunState::Pending;
@@ -1400,10 +1476,19 @@ fn compute_row_state(
     if current_rel == Some(key.as_str()) {
         return RowRunState::InProgress;
     }
+    if let Some(sub) = current_sub_rel {
+        if is_path_prefix_of(&key, sub) {
+            return RowRunState::InProgress;
+        }
+    }
     if failed_rel_paths.contains(&key) {
         return RowRunState::Failed;
     }
-    if completed_rel_paths.contains(&key) {
+    if completed_rel_paths.contains(&key)
+        || in_run_done_subdirs.contains(&key)
+        || has_ancestor_in(&key, completed_rel_paths)
+        || has_ancestor_in(&key, in_run_done_subdirs)
+    {
         return RowRunState::Completed;
     }
     if node.is_dir && !node.compress && node.children_loaded {
@@ -1414,7 +1499,14 @@ fn compute_row_state(
         for child in &node.children {
             if child.selected {
                 has_selected_child = true;
-                match compute_row_state(child, completed_rel_paths, failed_rel_paths, current_rel) {
+                match compute_row_state(
+                    child,
+                    completed_rel_paths,
+                    in_run_done_subdirs,
+                    failed_rel_paths,
+                    current_rel,
+                    current_sub_rel,
+                ) {
                     RowRunState::InProgress => {
                         any_in_progress = true;
                         all_done = false;
@@ -1461,8 +1553,10 @@ struct RowRenderCtx<'a> {
     divider_w: f32,
     right_w: f32,
     completed_rel_paths: &'a HashSet<String>,
+    in_run_done_subdirs: &'a HashSet<String>,
     failed_rel_paths: &'a HashSet<String>,
     current_rel: Option<&'a str>,
+    current_sub_rel: Option<&'a str>,
     current_task_kind: Option<TaskKind>,
     active_pct: u32,
 }
@@ -1486,8 +1580,10 @@ fn render_synced_row(
     let row_state = compute_row_state(
         node,
         ctx.completed_rel_paths,
+        ctx.in_run_done_subdirs,
         ctx.failed_rel_paths,
         ctx.current_rel,
+        ctx.current_sub_rel,
     );
     let done_green = Color32::from_rgb(76, 210, 120);
     let active_amber = Color32::from_rgb(245, 195, 75);
