@@ -976,7 +976,6 @@ where
     }
 
     let total_bytes: u64 = files_to_pack.iter().map(|(_, _, sz)| *sz).sum();
-    let archive_needs_zip64 = total_bytes >= 0xFFFF_FFFF;
     let mut processed_bytes: u64 = 0;
     let mut buf = vec![0u8; 1024 * 1024];
     let mut last_emit = Instant::now();
@@ -994,19 +993,21 @@ where
             return Err("已取消".to_string());
         }
 
-        let entry_options = options.large_file(archive_needs_zip64 || *file_size >= 0xFFFF_FFFF);
-
+        // Only set large_file(true) when an individual file itself >= 4 GiB.
+        // ZipWriter automatically handles >4 GiB total archive offsets & ZIP64 EOCD
+        // without emitting conflicting Zip64 extra fields on small files/directories.
         if abs_path.is_dir() {
             let dir_entry = if rel_zip_name.ends_with('/') {
                 rel_zip_name.clone()
             } else {
                 format!("{rel_zip_name}/")
             };
-            zip.add_directory(dir_entry, entry_options)
+            zip.add_directory(dir_entry, options)
                 .map_err(|e| format!("写入 ZIP 目录项失败: {e}"))?;
             continue;
         }
 
+        let entry_options = options.large_file(*file_size >= 0xFFFF_FFFF);
         zip.start_file(rel_zip_name, entry_options)
             .map_err(|e| format!("创建 ZIP 文件项失败 ({rel_zip_name}): {e}"))?;
 
