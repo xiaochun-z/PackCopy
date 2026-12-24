@@ -2,11 +2,14 @@
 
 mod app;
 mod config;
+mod directory;
 mod engine;
 mod i18n;
+mod output;
 mod power;
 mod session;
 mod tree;
+mod validation;
 
 use app::PackCopyApp;
 use config::AppConfig;
@@ -79,9 +82,10 @@ fn setup_cjk_fonts(ctx: &egui::Context) {
 
     for path in candidates {
         if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk_font".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "cjk_font".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
             if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                 family.push("cjk_font".to_owned());
             }

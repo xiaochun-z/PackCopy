@@ -1,11 +1,12 @@
 use crate::config::{detect_seven_zip, is_seven_zip_available, AppConfig, ConflictPolicy};
-use crate::engine::{execute_tasks, CopyTask, EngineEvent, TaskKind, TaskResultStatus};
+use crate::engine::{execute_prepared, CopyTask, EngineEvent, TaskKind, TaskResultStatus};
 use crate::i18n::{tr, Lang, LanguageSetting};
-use crate::session::SavedSession;
+use crate::session::{RunOptions, SavedSession};
 use crate::tree::{
     build_copy_plan, count_dest_entries, format_bytes, normalize_rel_path, scan_source_root,
     summarize_selection, FileNode,
 };
+use crate::validation;
 use eframe::egui::{self, Color32, RichText};
 use egui_phosphor::regular as icon;
 use std::collections::{HashMap, HashSet};
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DestProbe {
@@ -46,7 +47,17 @@ enum RowRunState {
     Failed,
 }
 
+struct PendingRun {
+    tasks: Vec<CopyTask>,
+    snapshot: Arc<Vec<CopyTask>>,
+    config: AppConfig,
+    is_resume: bool,
+    result: Receiver<Result<validation::OutputGuard, String>>,
+}
+
 pub struct PackCopyApp {
+    pending_run: Option<PendingRun>,
+    skipped_links: usize,
     config: AppConfig,
     source_path: String,
     dest_path: String,
@@ -83,7 +94,12 @@ pub struct PackCopyApp {
 
     pending_restore_session: Option<SavedSession>,
     resumable_session: Option<SavedSession>,
-    active_tasks_snapshot: Vec<CopyTask>,
+    active_tasks_snapshot: Arc<Vec<CopyTask>>,
+    checkpoint: Option<thread::JoinHandle<Result<(), String>>>,
+    checkpoint_at: Instant,
+    progress_dirty: bool,
+    run_options: Option<RunOptions>,
+    save_error: Option<String>,
     completed_rel_paths: HashSet<String>,
     failed_rel_paths: HashSet<String>,
     auto_scan_done: bool,
@@ -113,7 +129,13 @@ impl PackCopyApp {
 
         let completed_rel_paths: HashSet<String> = saved_session
             .as_ref()
-            .map(|s| s.completed_paths.iter().cloned().collect())
+            .map(|s| {
+                if s.in_progress {
+                    s.verified_completed()
+                } else {
+                    s.completed_paths.iter().cloned().collect()
+                }
+            })
             .unwrap_or_default();
 
         let settings_draft = config.clone();
@@ -133,6 +155,8 @@ impl PackCopyApp {
             seven_zip_ok,
             draft_seven_zip_ok: seven_zip_ok,
             is_running: false,
+            pending_run: None,
+            skipped_links: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             engine_rx: None,
             worker_handle: None,
@@ -151,14 +175,19 @@ impl PackCopyApp {
             status_banner: None,
             pending_restore_session: saved_session,
             resumable_session,
-            active_tasks_snapshot: Vec::new(),
+            active_tasks_snapshot: Arc::default(),
+            checkpoint: None,
+            checkpoint_at: Instant::now(),
+            progress_dirty: false,
+            run_options: None,
+            save_error: None,
             completed_rel_paths,
             failed_rel_paths: HashSet::new(),
             auto_scan_done: false,
         };
 
         if !app.dest_path.is_empty() {
-            app.refresh_dest();
+            app.dest_entry_count = count_dest_entries(Path::new(&app.dest_path));
         }
         app
     }
@@ -167,11 +196,22 @@ impl PackCopyApp {
         self.config.effective_lang()
     }
 
-    fn save_current_session(&self, in_progress: bool, tasks: Vec<CopyTask>) {
-        if self.source_path.trim().is_empty() {
-            return;
+    fn finish_checkpoint(&mut self) {
+        if let Some(handle) = self.checkpoint.take() {
+            self.save_error = handle
+                .join()
+                .unwrap_or_else(|_| Err("Session writer stopped".into()))
+                .err();
         }
-        let session = SavedSession::capture_from_tree(
+    }
+
+    fn current_session(&self, in_progress: bool) -> SavedSession {
+        let tasks = if in_progress {
+            self.active_tasks_snapshot.clone()
+        } else {
+            Arc::default()
+        };
+        let mut session = SavedSession::capture_from_tree(
             self.source_path.trim(),
             self.dest_path.trim(),
             &self.source_tree,
@@ -179,7 +219,45 @@ impl PackCopyApp {
             in_progress,
             tasks,
         );
-        let _ = session.save();
+        if in_progress {
+            session.run_options.clone_from(&self.run_options);
+        }
+        session
+    }
+
+    fn save_current_session(&mut self, in_progress: bool) {
+        self.finish_checkpoint();
+        self.progress_dirty = false;
+        if self.source_path.trim().is_empty() || self.scanned_source_path != self.source_path.trim()
+        {
+            return;
+        }
+        let session = self.current_session(in_progress);
+        self.save_error = session.save().err();
+        self.checkpoint_at = Instant::now();
+        if in_progress && !self.is_running {
+            self.resumable_session = Some(session);
+        }
+    }
+
+    fn poll_checkpoint(&mut self, ctx: &egui::Context) {
+        if self.checkpoint.as_ref().is_some_and(|h| h.is_finished()) {
+            self.finish_checkpoint();
+        }
+        if self.progress_dirty && self.checkpoint.is_none() {
+            let wait = Duration::from_secs(2).saturating_sub(self.checkpoint_at.elapsed());
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
+                return;
+            }
+            let snapshot = self.current_session(true);
+            self.progress_dirty = false;
+            self.checkpoint_at = Instant::now();
+            self.checkpoint = Some(thread::spawn(move || snapshot.save()));
+        }
+        if self.checkpoint.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
     }
 
     fn start_scan_source(&mut self, ctx: &egui::Context) {
@@ -189,14 +267,17 @@ impl PackCopyApp {
             self.status_banner = Some((t.err_select_source.to_string(), true));
             return;
         }
-        if !self.scanned_source_path.is_empty()
-            && !self.scanned_source_path.eq_ignore_ascii_case(&trimmed)
-        {
+        if !self.scanned_source_path.is_empty() && self.scanned_source_path != trimmed {
             self.completed_rel_paths.clear();
             self.failed_rel_paths.clear();
             self.dest_probe_cache.clear();
         }
-        self.scanned_source_path = trimmed.clone();
+        if self.scanned_source_path == trimmed {
+            self.pending_restore_session = Some(self.current_session(false));
+        }
+        // Only a successful scan can authorize execution for this input.
+        self.scanned_source_path.clear();
+        self.source_tree.clear();
         self.config.last_source = trimmed.clone();
         let _ = self.config.save();
 
@@ -218,6 +299,13 @@ impl PackCopyApp {
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
+    }
+
+    fn clear_destination_state(&mut self) {
+        self.completed_rel_paths.clear();
+        self.failed_rel_paths.clear();
+        self.dest_probe_cache.clear();
+        self.dest_entry_count = 0;
     }
 
     fn refresh_dest(&mut self) {
@@ -244,12 +332,17 @@ impl PackCopyApp {
         let t = tr(self.lang());
         let src_trimmed = self.source_path.trim();
         let dest_trimmed = self.dest_path.trim();
-        if dest_trimmed.is_empty() {
-            self.status_banner = Some((t.err_select_dest.to_string(), true));
+        if self.scanning_source || src_trimmed.is_empty() || src_trimmed != self.scanned_source_path
+        {
+            self.status_banner = Some((t.err_rescan.into(), true));
             return;
         }
-        if is_same_or_nested_dest(src_trimmed, dest_trimmed) {
-            self.status_banner = Some((t.err_nested_dest.to_string(), true));
+        if let Some(err) = self.source_tree.iter().find_map(FileNode::scan_error) {
+            self.status_banner = Some((err.to_owned(), true));
+            return;
+        }
+        if dest_trimmed.is_empty() {
+            self.status_banner = Some((t.err_select_dest.to_string(), true));
             return;
         }
         if self.source_tree.is_empty() {
@@ -265,35 +358,55 @@ impl PackCopyApp {
             return;
         }
 
-        self.launch_tasks(ctx, tasks.clone(), tasks, self.config.clone(), false);
+        self.launch_tasks(
+            ctx,
+            tasks.clone(),
+            Arc::new(tasks),
+            self.config.clone(),
+            false,
+        );
     }
 
     fn resume_saved_session(&mut self, ctx: &egui::Context) {
         let t = tr(self.lang());
-        let Some(session) = self.resumable_session.take() else {
+        let Some(mut session) = self.resumable_session.clone() else {
             return;
         };
-        if !session.source_path.is_empty() {
-            self.source_path = session.source_path.clone();
+        if self.scanning_source
+            || self.scanned_source_path.is_empty()
+            || self.scanned_source_path != session.source_path
+            || self.source_path.trim() != session.source_path
+            || self.dest_path.trim() != session.dest_path
+        {
+            self.status_banner = Some((
+                format!(
+                    "{}  {} → {}",
+                    t.err_rescan, session.source_path, session.dest_path
+                ),
+                true,
+            ));
+            return;
         }
-        if !session.dest_path.is_empty() {
-            self.dest_path = session.dest_path.clone();
-            self.refresh_dest();
-        }
+        session.mark_repairs();
+        self.completed_rel_paths = session.verified_completed();
         let remaining_tasks: Vec<CopyTask> = session
             .saved_tasks
             .iter()
-            .filter(|t| t.source_rel.is_empty() || !self.completed_rel_paths.contains(&t.source_rel))
+            .filter(|t| !self.completed_rel_paths.contains(&t.source_rel))
             .cloned()
             .collect();
 
         if remaining_tasks.is_empty() {
+            self.resumable_session = None;
             self.status_banner = Some((t.msg_all_already_done.to_string(), false));
-            self.save_current_session(false, Vec::new());
+            self.save_current_session(false);
             return;
         }
 
-        let skipped_before = session.saved_tasks.len().saturating_sub(remaining_tasks.len());
+        let skipped_before = session
+            .saved_tasks
+            .len()
+            .saturating_sub(remaining_tasks.len());
         if skipped_before > 0 {
             self.logs.push(match self.lang() {
                 Lang::Zh => format!(
@@ -310,37 +423,153 @@ impl PackCopyApp {
         }
 
         let mut resume_config = self.config.clone();
-        // Resume always skips already completed destination files/archives
-        resume_config.conflict_policy = ConflictPolicy::Skip;
-        self.launch_tasks(ctx, remaining_tasks, session.saved_tasks, resume_config, true);
+        if let Some(options) = &session.run_options {
+            options.apply(&mut resume_config);
+        } else {
+            resume_config.conflict_policy = ConflictPolicy::Skip;
+        }
+        self.launch_tasks(
+            ctx,
+            remaining_tasks,
+            session.saved_tasks,
+            resume_config,
+            true,
+        );
+    }
+
+    fn begin_run(&mut self, config: &AppConfig, is_resume: bool) {
+        if !is_resume {
+            self.completed_rel_paths.clear();
+        }
+        self.run_options = Some(RunOptions::capture(config));
     }
 
     fn launch_tasks(
         &mut self,
         ctx: &egui::Context,
         tasks: Vec<CopyTask>,
-        full_snapshot: Vec<CopyTask>,
+        full_snapshot: Arc<Vec<CopyTask>>,
         config: AppConfig,
         is_resume: bool,
     ) {
         let lang = config.effective_lang();
         let t = tr(lang);
+        match validation::nested(
+            Path::new(self.source_path.trim()),
+            Path::new(self.dest_path.trim()),
+            &full_snapshot,
+        ) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.status_banner = Some((t.err_nested_dest.into(), true));
+                return;
+            }
+            Err(e) => {
+                self.status_banner = Some((e.to_string(), true));
+                return;
+            }
+        }
+        if let Some(path) = validation::collision(&full_snapshot, &config.active_exclude_patterns())
+        {
+            self.status_banner = Some((format!("{} {}", t.err_conflict, path.display()), true));
+            return;
+        }
         let needs_compress = tasks.iter().any(|t| t.kind == TaskKind::Compress);
         let has_7z = is_seven_zip_available(&config.seven_zip_path);
         self.seven_zip_ok = has_7z;
         if needs_compress && !has_7z {
+            if tasks.iter().any(|t| {
+                t.kind == TaskKind::Compress
+                    && t.dest
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
+            }) {
+                self.status_banner = Some((t.err_missing_7z.into(), true));
+                return;
+            }
             self.logs.push(t.msg_zip_fallback_log.to_string());
         }
 
+        // Keep the previous queue and its durable snapshot until physical
+        // validation succeeds. Cancel/close during preflight is a no-op on disk.
+        let src = PathBuf::from(self.source_path.trim());
+        let dst = PathBuf::from(self.dest_path.trim());
+        let plan = full_snapshot.clone();
+        let patterns = config.active_exclude_patterns();
+        let (tx, result) = mpsc::channel();
+        self.cancel_flag.store(false, Ordering::Relaxed);
+        let cancel = self.cancel_flag.clone();
+        let wake = ctx.clone();
+        self.pending_run = Some(PendingRun {
+            tasks,
+            snapshot: full_snapshot,
+            config,
+            is_resume,
+            result,
+        });
+        self.is_running = true;
+        self.current_task_label = match lang {
+            Lang::Zh => "正在检查目标路径",
+            Lang::En => "Checking destination paths",
+        }
+        .into();
+        self.current_task_detail.clear();
+        self.status_banner = None;
+        thread::spawn(move || {
+            let _ = tx.send(validation::OutputGuard::prepare(
+                &src, &dst, &plan, &patterns, &cancel,
+            ));
+            wake.request_repaint();
+        });
+    }
+
+    fn poll_preflight(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending_run else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Preflight stopped".into()),
+        };
+        let PendingRun {
+            tasks,
+            snapshot: full_snapshot,
+            config,
+            is_resume,
+            ..
+        } = self.pending_run.take().unwrap();
+        let lang = config.effective_lang();
+        let t = tr(lang);
+        let cancelled = self.cancel_flag.load(Ordering::Relaxed);
+        let guard = match result {
+            Ok(guard) if !cancelled => guard,
+            other => {
+                self.is_running = false;
+                let message = if cancelled {
+                    match lang {
+                        Lang::Zh => "已取消检查",
+                        Lang::En => "Check cancelled",
+                    }
+                    .to_string()
+                } else {
+                    other.err().unwrap_or_default()
+                };
+                self.current_task_label = message.clone();
+                self.status_banner = Some((message, !cancelled));
+                return;
+            }
+        };
+        self.skipped_links = 0;
+        self.begin_run(&config, is_resume);
         self.resumable_session = None;
         self.failed_rel_paths.clear();
         self.current_source_rel = None;
         self.current_sub_rel = None;
         self.in_run_done_subdirs.clear();
         self.active_tasks_snapshot = full_snapshot.clone();
-        self.save_current_session(true, full_snapshot);
-
         self.is_running = true;
+        self.save_current_session(true);
         self.run_started_at = Some(Instant::now());
         self.last_elapsed_secs = 0;
         self.cancel_flag.store(false, Ordering::Relaxed);
@@ -357,7 +586,11 @@ impl PackCopyApp {
         self.logs.push(match lang {
             Lang::Zh => format!(
                 "=== {}：共 {} 项，目标目录 {} ===",
-                if is_resume { "断点续传" } else { "开始任务" },
+                if is_resume {
+                    "断点续传"
+                } else {
+                    "开始任务"
+                },
                 tasks.len(),
                 self.dest_path.trim()
             ),
@@ -375,13 +608,14 @@ impl PackCopyApp {
         let ctx_clone = ctx.clone();
 
         self.worker_handle = Some(thread::spawn(move || {
-            execute_tasks(tasks, config, cancel, tx, move || {
+            execute_prepared(&tasks, guard, config, cancel, tx, move || {
                 ctx_clone.request_repaint();
             });
         }));
     }
 
     fn poll_background(&mut self) {
+        let lang = self.lang();
         if let Some(rx) = &self.scan_rx {
             if let Ok(result) = rx.try_recv() {
                 self.scanning_source = false;
@@ -391,8 +625,7 @@ impl PackCopyApp {
                         let count = nodes.len();
                         let mut restored_msg = false;
                         if let Some(session) = self.pending_restore_session.take() {
-                            if session.source_path.trim().eq_ignore_ascii_case(self.source_path.trim())
-                            {
+                            if session.source_path.trim() == self.source_path.trim() {
                                 session.apply_to_tree(
                                     &PathBuf::from(self.source_path.trim()),
                                     &mut nodes,
@@ -400,6 +633,7 @@ impl PackCopyApp {
                                 restored_msg = true;
                             }
                         }
+                        self.scanned_source_path = self.source_path.trim().to_owned();
                         self.source_tree = nodes;
                         self.status_banner = Some((
                             match (self.lang(), restored_msg) {
@@ -476,11 +710,12 @@ impl PackCopyApp {
                         self.current_item_fraction = item_fraction;
                         self.current_task_detail = detail;
                         if let Some(new_sub) = active_sub_rel {
-                            // If robocopy/rsync moved to a new sibling subdir under current_source_rel,
+                            // If the directory walker moved to a new sibling subdir under current_source_rel,
                             // mark the previous sibling subdir as completed in-run!
-                            if let (Some(parent), Some(prev_sub)) =
-                                (self.current_source_rel.as_deref(), self.current_sub_rel.as_deref())
-                            {
+                            if let (Some(parent), Some(prev_sub)) = (
+                                self.current_source_rel.as_deref(),
+                                self.current_sub_rel.as_deref(),
+                            ) {
                                 if let (Some(prev_child), Some(new_child)) = (
                                     first_child_under(parent, prev_sub),
                                     first_child_under(parent, &new_sub),
@@ -489,7 +724,9 @@ impl PackCopyApp {
                                         self.in_run_done_subdirs.insert(prev_child);
                                         self.logs.push(match self.lang() {
                                             Lang::Zh => format!("  ↳ 拷贝子目录: {new_child}"),
-                                            Lang::En => format!("  ↳ Copying subfolder: {new_child}"),
+                                            Lang::En => {
+                                                format!("  ↳ Copying subfolder: {new_child}")
+                                            }
                                         });
                                         need_refresh_dest = true;
                                     }
@@ -513,18 +750,13 @@ impl PackCopyApp {
                             self.current_sub_rel = None;
                             self.in_run_done_subdirs.clear();
                         }
-                        if matches!(
-                            status,
-                            TaskResultStatus::Succeeded | TaskResultStatus::Skipped
-                        ) {
+                        if status == TaskResultStatus::Succeeded {
                             if !source_rel.is_empty() {
                                 self.failed_rel_paths.remove(&source_rel);
                                 self.completed_rel_paths.insert(source_rel);
                                 need_save_progress = true;
                             }
-                            if status == TaskResultStatus::Succeeded {
-                                need_refresh_dest = true;
-                            }
+                            need_refresh_dest = true;
                         } else if status == TaskResultStatus::Failed && !source_rel.is_empty() {
                             self.failed_rel_paths.insert(source_rel);
                         }
@@ -549,7 +781,7 @@ impl PackCopyApp {
                         } else {
                             1.0
                         };
-                        let summary = match (self.lang(), cancelled) {
+                        let mut summary = match (self.lang(), cancelled) {
                             (Lang::Zh, true) => format!(
                                 "任务已取消：成功 {succeeded}，跳过 {skipped}，失败 {failed}（下次可点击续传）"
                             ),
@@ -563,11 +795,27 @@ impl PackCopyApp {
                                 "Finished: {succeeded} succeeded, {skipped} skipped, {failed} failed"
                             ),
                         };
+                        if self.skipped_links > 0 {
+                            summary.push_str(&match lang {
+                                Lang::Zh => format!(" · 跳过链接 {}", self.skipped_links),
+                                Lang::En => format!(" · Links skipped: {}", self.skipped_links),
+                            });
+                        }
                         self.current_task_label = summary.clone();
                         self.current_task_detail.clear();
                         self.logs.push(format!("=== {summary} ==="));
                         self.status_banner = Some((summary, failed > 0));
                         need_refresh_dest = true;
+                    }
+                    EngineEvent::LinkSkipped(path) => {
+                        self.skipped_links += 1;
+                        self.logs.push(match lang {
+                            Lang::Zh => format!("跳过链接（不跟随）：{}", path.display()),
+                            Lang::En => format!("Link skipped (not followed): {}", path.display()),
+                        });
+                        if self.logs.len() > 500 {
+                            self.logs.remove(0);
+                        }
                     }
                     EngineEvent::Log(line) => {
                         self.logs.push(line);
@@ -585,21 +833,20 @@ impl PackCopyApp {
                 let _ = handle.join();
             }
             if !cancelled && failed == 0 {
-                self.active_tasks_snapshot.clear();
-                self.save_current_session(false, Vec::new());
+                self.active_tasks_snapshot = Arc::default();
+                self.save_current_session(false);
             } else {
                 // Keep session marked in_progress so user can resume cleanly
-                let tasks = self.active_tasks_snapshot.clone();
-                self.save_current_session(true, tasks);
-                self.resumable_session = SavedSession::load()
-                    .filter(|s| s.in_progress && !s.saved_tasks.is_empty());
+                self.save_current_session(true);
             }
         } else if need_save_progress {
-            // Persist newly completed items immediately so crashes/interrupts preserve green state
-            self.save_current_session(true, self.active_tasks_snapshot.clone());
+            self.progress_dirty = true;
         }
         if need_refresh_dest {
-            self.refresh_dest();
+            self.dest_probe_cache.clear();
+            if !self.is_running {
+                self.refresh_dest();
+            }
         }
     }
 
@@ -627,7 +874,11 @@ impl PackCopyApp {
                     )
                     .fill(Color32::from_rgb(38, 128, 72));
                     if ui
-                        .add_enabled(!self.scanning_source, start_btn)
+                        .add_enabled(
+                            !self.scanning_source
+                                && self.source_path.trim() == self.scanned_source_path,
+                            start_btn,
+                        )
                         .clicked()
                     {
                         self.start_execution(ctx);
@@ -689,23 +940,18 @@ impl PackCopyApp {
                             t.solid_off
                         };
                         let level_text = match lang {
-                            Lang::Zh => format!(
-                                "7z 压缩率: mx={} {}",
-                                self.config.compression_level, solid
-                            ),
+                            Lang::Zh => {
+                                format!("7z 压缩率: mx={} {}", self.config.compression_level, solid)
+                            }
                             Lang::En => {
                                 format!("7z: mx={} {}", self.config.compression_level, solid)
                             }
                         };
                         ui.label(RichText::new(level_text).weak());
                     } else {
-                        let level_text = format!(
-                            "{} {}",
-                            t.zip_fallback_badge, self.config.compression_level
-                        );
-                        ui.label(
-                            RichText::new(level_text).color(Color32::from_rgb(225, 175, 70)),
-                        );
+                        let level_text =
+                            format!("{} {}", t.zip_fallback_badge, self.config.compression_level);
+                        ui.label(RichText::new(level_text).color(Color32::from_rgb(225, 175, 70)));
                     }
 
                     let excludes = self.config.active_exclude_patterns();
@@ -722,38 +968,61 @@ impl PackCopyApp {
                 });
             });
 
-            if let Some(session) = &self.resumable_session.clone() {
+            if let Some(session) = &self.resumable_session {
                 if !self.is_running {
+                    let policy = session.resume_policy();
+                    let label = match policy {
+                        ConflictPolicy::Overwrite => t.settings_conflict_overwrite,
+                        ConflictPolicy::Skip => t.skip_label,
+                    };
+                    let detail = match lang {
+                        Lang::Zh => {
+                            format!("续传目标 {}  ·  冲突策略：{}", session.dest_path, label)
+                        }
+                        Lang::En => {
+                            format!("Resume to {}  ·  On conflict: {}", session.dest_path, label)
+                        }
+                    };
+                    let task_count = session.saved_tasks.len();
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.colored_label(
+                        if policy == ConflictPolicy::Overwrite {
+                            Color32::from_rgb(240, 160, 60)
+                        } else {
+                            ui.visuals().text_color()
+                        },
+                        detail,
+                    );
+                    ui.horizontal_wrapped(|ui| {
                         let resume_text = match lang {
                             Lang::Zh => format!(
-                                "{} 恢复上次未完成的任务（断点续传，共 {} 项，自动跳过已完成）",
-                                icon::ARROWS_CLOCKWISE,
-                                session.saved_tasks.len()
+                                "{} 续传（共 {task_count} 项，已完成目录仅补缺）",
+                                icon::ARROWS_CLOCKWISE
                             ),
                             Lang::En => format!(
-                                "{} Resume unfinished session ({} tasks, auto-skips completed)",
-                                icon::ARROWS_CLOCKWISE,
-                                session.saved_tasks.len()
+                                "{} Resume ({task_count} tasks, fill gaps in completed folders)",
+                                icon::ARROWS_CLOCKWISE
                             ),
                         };
                         let resume_btn = egui::Button::new(
                             RichText::new(resume_text).strong().color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(35, 115, 195));
-                        if ui.add(resume_btn).clicked() {
+                        if ui.add_enabled(!self.scanning_source, resume_btn).clicked() {
                             self.resume_saved_session(ctx);
                         }
                         if ui.button(t.ignore_btn).clicked() {
                             self.resumable_session = None;
                             self.completed_rel_paths.clear();
-                            self.save_current_session(false, Vec::new());
+                            self.save_current_session(false);
                         }
                     });
                 }
             }
 
+            if let Some(err) = &self.save_error {
+                ui.colored_label(Color32::RED, format!("{} {err}", t.err_save));
+            }
             if let Some((msg, is_err)) = &self.status_banner {
                 ui.add_space(2.0);
                 let color = if *is_err {
@@ -786,8 +1055,7 @@ impl PackCopyApp {
                 } else if !self.is_running && self.completed_tasks >= self.total_tasks {
                     1.0
                 } else {
-                    ((self.completed_tasks as f32 + item_contribution)
-                        / self.total_tasks as f32)
+                    ((self.completed_tasks as f32 + item_contribution) / self.total_tasks as f32)
                         .clamp(0.0, 1.0)
                 };
 
@@ -795,12 +1063,12 @@ impl PackCopyApp {
                     .run_started_at
                     .map(|t| t.elapsed().as_secs())
                     .unwrap_or(self.last_elapsed_secs);
-                let elapsed_suffix = if self.total_tasks > 0 && (self.is_running || elapsed_secs > 0)
-                {
-                    format!(" — {} {}", t.elapsed_label, format_duration(elapsed_secs))
-                } else {
-                    String::new()
-                };
+                let elapsed_suffix =
+                    if self.total_tasks > 0 && (self.is_running || elapsed_secs > 0) {
+                        format!(" — {} {}", t.elapsed_label, format_duration(elapsed_secs))
+                    } else {
+                        String::new()
+                    };
 
                 ui.horizontal(|ui| {
                     ui.label(t.total_progress_label);
@@ -1018,6 +1286,15 @@ impl PackCopyApp {
                     .desired_width(edit_w)
                     .hint_text(t.source_hint),
             );
+            if resp.changed() {
+                self.source_tree.clear();
+                self.scanned_source_path.clear();
+                self.scan_rx = None;
+                self.scanning_source = false;
+                self.completed_rel_paths.clear();
+                self.failed_rel_paths.clear();
+                self.status_banner = Some((t.err_rescan.into(), false));
+            }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.start_scan_source(ctx);
             }
@@ -1107,6 +1384,9 @@ impl PackCopyApp {
                     .desired_width(edit_w)
                     .hint_text(t.dest_hint),
             );
+            if resp.changed() {
+                self.clear_destination_state();
+            }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.refresh_dest();
             }
@@ -1115,6 +1395,7 @@ impl PackCopyApp {
                 .clicked()
             {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.clear_destination_state();
                     self.dest_path = folder.to_string_lossy().to_string();
                     self.refresh_dest();
                 }
@@ -1178,8 +1459,7 @@ impl PackCopyApp {
                     }
                     if ui.button(t.browse_btn).clicked() {
                         if let Some(file) = rfd::FileDialog::new().pick_file() {
-                            self.settings_draft.seven_zip_path =
-                                file.to_string_lossy().to_string();
+                            self.settings_draft.seven_zip_path = file.to_string_lossy().to_string();
                             self.draft_seven_zip_ok =
                                 is_seven_zip_available(&self.settings_draft.seven_zip_path);
                         }
@@ -1262,7 +1542,10 @@ impl PackCopyApp {
                 ui.add_space(6.0);
 
                 ui.label(RichText::new(t.settings_exclude_header).strong());
-                ui.checkbox(&mut self.settings_draft.exclude_enabled, t.settings_exclude_cb);
+                ui.checkbox(
+                    &mut self.settings_draft.exclude_enabled,
+                    t.settings_exclude_cb,
+                );
                 ui.horizontal_wrapped(|ui| {
                     let presets: &[(&str, &[&str])] = &[
                         (
@@ -1272,7 +1555,13 @@ impl PackCopyApp {
                         ("+ Rust", &["target"]),
                         (
                             "+ Python",
-                            &[".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache"],
+                            &[
+                                ".venv",
+                                "venv",
+                                "__pycache__",
+                                ".pytest_cache",
+                                ".mypy_cache",
+                            ],
                         ),
                         ("+ Go", &["vendor", "bin", "*.test"]),
                         (
@@ -1296,7 +1585,8 @@ impl PackCopyApp {
                         ),
                     ];
                     for (label, items) in presets {
-                        let tip = format!("{}\n{}", t.settings_exclude_tip_prefix, items.join(", "));
+                        let tip =
+                            format!("{}\n{}", t.settings_exclude_tip_prefix, items.join(", "));
                         if ui.small_button(*label).on_hover_text(tip).clicked() {
                             append_exclude_preset(&mut self.settings_draft, items);
                         }
@@ -1379,7 +1669,9 @@ impl eframe::App for PackCopyApp {
                 self.start_scan_source(ctx);
             }
         }
+        self.poll_preflight(ctx);
         self.poll_background();
+        self.poll_checkpoint(ctx);
         self.render_top_bar(ctx);
         self.render_bottom_panel(ctx);
         self.render_dual_panes(ctx);
@@ -1389,12 +1681,19 @@ impl eframe::App for PackCopyApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.is_running {
             self.cancel_flag.store(true, Ordering::Relaxed);
-            self.save_current_session(true, self.active_tasks_snapshot.clone());
+            if self.pending_run.take().is_some() {
+                return;
+            }
             if let Some(handle) = self.worker_handle.take() {
                 let _ = handle.join();
             }
+            // Drain the last completion events before persisting on shutdown.
+            self.poll_background();
+            if self.is_running {
+                self.save_current_session(true);
+            }
         } else if self.resumable_session.is_none() {
-            self.save_current_session(false, Vec::new());
+            self.save_current_session(false);
         }
     }
 }
@@ -1609,15 +1908,20 @@ fn render_synced_row(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     let mut sel = node.selected;
-                    let sel_resp =
-                        ui.add_enabled(!ctx.locked, egui::Checkbox::without_text(&mut sel));
+                    let sel_resp = ui.add_enabled(
+                        !ctx.locked,
+                        egui::Checkbox::without_text(&mut sel)
+                            .indeterminate(node.partially_selected()),
+                    );
                     if sel_resp.changed() {
                         node.set_selected_recursive(sel);
                     }
 
                     let mut comp = node.compress;
-                    let comp_resp =
-                        ui.add_enabled(!ctx.locked, egui::Checkbox::without_text(&mut comp));
+                    let comp_resp = ui.add_enabled(
+                        !ctx.locked && !node.is_link,
+                        egui::Checkbox::without_text(&mut comp),
+                    );
                     if comp_resp.changed() {
                         node.set_compress_only(comp);
                     }
@@ -1682,7 +1986,13 @@ fn render_synced_row(
                     ui.label(RichText::new(glyph).size(15.0).color(glyph_color));
 
                     let normal_text = Color32::from_rgb(216, 222, 232);
-                    let name_rich = if !node.selected {
+                    let name_rich = if node.is_link {
+                        let tag = match ctx.lang {
+                            Lang::Zh => "链接 · 跳过",
+                            Lang::En => "Link · skipped",
+                        };
+                        RichText::new(format!("{}  [{tag}]", node.name)).color(muted_skip)
+                    } else if !node.selected {
                         RichText::new(&node.name).color(muted_skip)
                     } else if let Some(sc) = state_color {
                         if row_state == RowRunState::InProgress {
@@ -1740,7 +2050,7 @@ fn render_synced_row(
                             },
                         );
 
-                        let (mode_label, mode_color) = if !node.selected {
+                        let (mode_label, mode_color) = if !node.selected || node.is_link {
                             (t.skip_label.to_string(), muted_skip)
                         } else {
                             match row_state {
@@ -1755,7 +2065,11 @@ fn render_synced_row(
                                             ctx.active_pct
                                         )
                                     } else {
-                                        format!("{} {}...", icon::ARROWS_CLOCKWISE, t.in_progress_label)
+                                        format!(
+                                            "{} {}...",
+                                            icon::ARROWS_CLOCKWISE,
+                                            t.in_progress_label
+                                        )
                                     };
                                     (text, active_amber)
                                 }
@@ -1833,7 +2147,7 @@ fn render_synced_row(
             |ui| {
                 ui.add_space(depth as f32 * 16.0 + 4.0);
 
-                if !node.selected {
+                if !node.selected || node.is_link {
                     ui.label(RichText::new(t.not_copied_label).color(muted_skip));
                 } else {
                     let target_name = if node.compress {
@@ -1898,13 +2212,12 @@ fn render_synced_row(
                                     if ctx.current_task_kind == Some(TaskKind::CopyDir) {
                                         format!("{} {}...", icon::ARROWS_CLOCKWISE, t.copying_verb)
                                     } else {
-                                        let verb = if ctx.current_task_kind
-                                            == Some(TaskKind::Compress)
-                                        {
-                                            t.compressing_verb
-                                        } else {
-                                            t.copying_verb
-                                        };
+                                        let verb =
+                                            if ctx.current_task_kind == Some(TaskKind::Compress) {
+                                                t.compressing_verb
+                                            } else {
+                                                t.copying_verb
+                                            };
                                         format!(
                                             "{} {} {}%",
                                             icon::ARROWS_CLOCKWISE,
@@ -2036,7 +2349,9 @@ fn render_synced_row(
 
     // Only recurse when expanded AND not compressed
     if node.is_dir && node.expanded && !node.compress {
-        if node.children.is_empty() {
+        if let Some(err) = &node.load_error {
+            ui.colored_label(Color32::RED, err);
+        } else if node.children.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space((depth + 1) as f32 * 16.0 + 62.0);
                 ui.label(RichText::new(t.empty_dir_hint).weak().small());
@@ -2045,6 +2360,7 @@ fn render_synced_row(
             for child in &mut node.children {
                 render_synced_row(ui, child, ctx, depth + 1, dest_probe_cache, row_idx);
             }
+            node.sync_selection();
         }
     }
 }
@@ -2084,34 +2400,6 @@ fn reveal_in_file_manager(path: &Path) {
     }
 }
 
-fn is_same_or_nested_dest(source: &str, dest: &str) -> bool {
-    if source.is_empty() || dest.is_empty() {
-        return false;
-    }
-    let normalize = |raw: &str| -> String {
-        let mut s = raw.trim().replace('\\', "/");
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        #[cfg(windows)]
-        {
-            s = s.to_lowercase();
-        }
-        s
-    };
-    let s = normalize(source);
-    let d = normalize(dest);
-    if s == d {
-        return true;
-    }
-    let prefix = if s.ends_with('/') {
-        s
-    } else {
-        format!("{s}/")
-    };
-    d.starts_with(&prefix)
-}
-
 fn append_exclude_preset(config: &mut AppConfig, items: &[&str]) {
     config.exclude_enabled = true;
     let existing: HashSet<String> = config
@@ -2133,7 +2421,7 @@ fn append_exclude_preset(config: &mut AppConfig, items: &[&str]) {
 fn clear_compress_recursive(nodes: &mut [FileNode]) {
     for node in nodes {
         node.compress = false;
-        clear_compress_recursive(&mut node.children);
+        node.clear_children_compress();
     }
 }
 
@@ -2209,12 +2497,105 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_nested_destination_guard() {
+        let is_same_or_nested_dest =
+            |src: &str, dst: &str| validation::nested(Path::new(src), Path::new(dst), &[]).unwrap();
         assert!(is_same_or_nested_dest(r"D:\", r"D:\"));
         assert!(is_same_or_nested_dest(r"D:\", r"D:\backup"));
         assert!(is_same_or_nested_dest(r"D:\backup", r"D:\backup\sub"));
         assert!(!is_same_or_nested_dest(r"D:\backup", r"D:\backup2"));
         assert!(!is_same_or_nested_dest(r"D:\", r"E:\doc\backup"));
+    }
+
+    #[test]
+    fn new_run_never_inherits_completed_paths() {
+        let mut app = PackCopyApp::new();
+        let config = app.config.clone();
+        app.completed_rel_paths.insert("a".into());
+        app.begin_run(&config, true);
+        assert!(app.completed_rel_paths.contains("a"));
+        app.begin_run(&config, false);
+        assert!(app.completed_rel_paths.is_empty());
+    }
+
+    #[test]
+    fn edited_source_cannot_execute_old_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a"), "data").unwrap();
+        let mut app = PackCopyApp::new();
+        app.source_tree = scan_source_root(root).unwrap();
+        app.scanned_source_path = root.display().to_string();
+        app.source_path = root.join("other").display().to_string();
+        app.dest_path = root.join("out").display().to_string();
+        app.start_execution(&egui::Context::default());
+        assert!(!app.is_running);
+        assert_eq!(
+            app.status_banner.unwrap().0,
+            tr(app.config.effective_lang()).err_rescan
+        );
+    }
+
+    #[test]
+    fn checkpoint_coalesces_changes_and_shares_immutable_plan() {
+        let mut app = PackCopyApp::new();
+        app.checkpoint_at = Instant::now();
+        app.progress_dirty = true;
+        app.poll_checkpoint(&egui::Context::default());
+        assert!(app.progress_dirty && app.checkpoint.is_none());
+        let snapshot = app.current_session(true);
+        assert!(Arc::ptr_eq(
+            &snapshot.saved_tasks,
+            &app.active_tasks_snapshot
+        ));
+        app.checkpoint = Some(thread::spawn(|| Err("disk full".into())));
+        app.finish_checkpoint();
+        assert_eq!(app.save_error.as_deref(), Some("disk full"));
+        assert!(app.checkpoint.is_none());
+    }
+
+    #[test]
+    fn rejected_preflight_keeps_old_queue_and_completion_state() {
+        let mut app = PackCopyApp::new();
+        app.resumable_session = Some(SavedSession {
+            source_path: "original".into(),
+            in_progress: true,
+            ..Default::default()
+        });
+        app.completed_rel_paths.insert("finished".into());
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("item"), "data").unwrap();
+        app.source_path = src.display().to_string();
+        app.scanned_source_path = app.source_path.clone();
+        app.dest_path = dst.display().to_string();
+        let tree = scan_source_root(&src).unwrap();
+        // A malformed output outside the root passes the lexical checks but
+        // must fail physical preflight before the session writer runs.
+        let mut tasks = build_copy_plan(&tree, &dst, "zip");
+        tasks[0].dest = temp.path().join("elsewhere");
+        let ctx = egui::Context::default();
+        app.launch_tasks(
+            &ctx,
+            tasks.clone(),
+            Arc::new(tasks),
+            AppConfig::default(),
+            false,
+        );
+        assert!(app.pending_run.is_some());
+        let limit = Instant::now() + Duration::from_secs(5);
+        while app.pending_run.is_some() {
+            app.poll_preflight(&ctx);
+            assert!(Instant::now() < limit);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!app.is_running && app.worker_handle.is_none());
+        assert_eq!(app.resumable_session.unwrap().source_path, "original");
+        assert!(app.completed_rel_paths.contains("finished"));
+        assert!(!dst.exists());
     }
 }

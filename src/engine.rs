@@ -1,6 +1,4 @@
-use crate::config::{
-    is_seven_zip_available, matches_exclude_pattern, AppConfig, ConflictPolicy,
-};
+use crate::config::{matches_exclude_pattern, AppConfig, ConflictPolicy};
 use crate::i18n::Lang;
 use crate::power::SleepInhibitor;
 use crate::tree::format_bytes;
@@ -34,6 +32,20 @@ pub struct CopyTask {
     pub source_rel: String,
     pub kind: TaskKind,
     pub estimated_bytes: u64,
+    #[serde(default)]
+    pub repair_only: bool,
+    #[serde(default)]
+    pub verify_legacy: bool,
+}
+
+impl CopyTask {
+    pub fn excluded(&self, patterns: &[String]) -> bool {
+        !patterns.is_empty()
+            && self
+                .source_rel
+                .split('/')
+                .any(|seg| !seg.is_empty() && matches_exclude_pattern(seg, patterns))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,11 +81,45 @@ pub enum EngineEvent {
         failed: usize,
         cancelled: bool,
     },
+    LinkSkipped(PathBuf),
     Log(String),
 }
 
+#[cfg(test)]
 pub fn execute_tasks<F>(
-    tasks: Vec<CopyTask>,
+    tasks: &[CopyTask],
+    scope: (&Path, &Path, &[CopyTask]),
+    config: AppConfig,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<EngineEvent>,
+    repaint: F,
+) where
+    F: Fn() + Send + Sync + 'static,
+{
+    let (source, dest, plan) = scope;
+    match crate::validation::OutputGuard::prepare(
+        source,
+        dest,
+        plan,
+        &config.active_exclude_patterns(),
+        &cancel,
+    ) {
+        Ok(guard) => execute_prepared(tasks, guard, config, cancel, tx, repaint),
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Log(e));
+            let _ = tx.send(EngineEvent::AllFinished {
+                succeeded: 0,
+                skipped: 0,
+                failed: 1,
+                cancelled: false,
+            });
+        }
+    }
+}
+
+pub fn execute_prepared<F>(
+    tasks: &[CopyTask],
+    guard: crate::validation::OutputGuard,
     config: AppConfig,
     cancel: Arc<AtomicBool>,
     tx: Sender<EngineEvent>,
@@ -103,8 +149,13 @@ pub fn execute_tasks<F>(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut cancelled = false;
+    let excludes = config.active_exclude_patterns();
 
-    for task in tasks.iter() {
+    let repair_config = AppConfig {
+        conflict_policy: ConflictPolicy::Skip,
+        ..config.clone()
+    };
+    for task in tasks {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             let _ = tx.send(EngineEvent::Log("任务已由用户取消。".to_string()));
@@ -113,7 +164,7 @@ pub fn execute_tasks<F>(
 
         let action_label = match (lang, task.kind) {
             (Lang::Zh, TaskKind::CopyFile) => format!("拷贝文件 {}", task.rel_display),
-            (Lang::Zh, TaskKind::CopyDir) => format!("系统拷贝目录 {}", task.rel_display),
+            (Lang::Zh, TaskKind::CopyDir) => format!("拷贝目录 {}", task.rel_display),
             (Lang::Zh, TaskKind::Compress) => format!("压缩 {}", task.rel_display),
             (Lang::Zh, TaskKind::CreateDir) => format!("创建目录 {}", task.rel_display),
             (Lang::En, TaskKind::CopyFile) => format!("Copy {}", task.rel_display),
@@ -129,13 +180,21 @@ pub fn execute_tasks<F>(
         });
         repaint();
 
-        let excludes = config.active_exclude_patterns();
-        if !excludes.is_empty()
-            && task
-                .source_rel
-                .split('/')
-                .any(|seg| !seg.is_empty() && matches_exclude_pattern(seg, &excludes))
+        if task
+            .source
+            .symlink_metadata()
+            .is_ok_and(|m| crate::validation::is_link(&m))
         {
+            skipped += 1;
+            let _ = tx.send(EngineEvent::LinkSkipped(task.source.clone()));
+            let _ = tx.send(EngineEvent::TaskFinished {
+                status: TaskResultStatus::Skipped,
+                source_rel: task.source_rel.clone(),
+            });
+            repaint();
+            continue;
+        }
+        if task.excluded(&excludes) {
             skipped += 1;
             let msg = match lang {
                 Lang::Zh => format!("按排除规则跳过: {}", task.rel_display),
@@ -169,12 +228,25 @@ pub fn execute_tasks<F>(
             continue;
         }
 
-        let result = match task.kind {
+        let result = guard.check_path(task).and_then(|_| match task.kind {
             TaskKind::CreateDir => execute_create_dir(task),
-            TaskKind::CopyFile => execute_copy_file(task, &config, &cancel, &tx, &repaint),
-            TaskKind::CopyDir => execute_copy_dir_os(task, &config, &cancel, &tx, &repaint),
-            TaskKind::Compress => execute_compress(task, &config, &cancel, &tx, &repaint),
-        };
+            TaskKind::CopyFile => execute_copy_file(task, &config, &cancel, &tx, &repaint, &guard),
+            TaskKind::CopyDir => crate::directory::DirectoryCopy {
+                task,
+                config: if task.repair_only {
+                    &repair_config
+                } else {
+                    &config
+                },
+                excludes: &excludes,
+                guard: &guard,
+                cancel: &cancel,
+                tx: &tx,
+                repaint: repaint.as_ref(),
+            }
+            .run(),
+            TaskKind::Compress => execute_compress(task, &config, &cancel, &tx, &repaint, &guard),
+        });
 
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -214,407 +286,9 @@ pub fn execute_tasks<F>(
     repaint();
 }
 
-/// Delegates whole-directory copy directly to the OS native copy tool
-/// (Windows: `robocopy`, Unix: `cp`), avoiding slow upfront recursive tree walks.
-fn execute_copy_dir_os<F>(
-    task: &CopyTask,
-    config: &AppConfig,
-    cancel: &Arc<AtomicBool>,
-    tx: &Sender<EngineEvent>,
-    repaint: &Arc<F>,
-) -> Result<String, String>
-where
-    F: Fn() + Send + Sync + 'static,
-{
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        let mut cmd = Command::new("robocopy");
-        cmd.arg(&task.source)
-            .arg(&task.dest)
-            .arg("/E")
-            .arg("/FP")
-            .arg("/R:1")
-            .arg("/W:2")
-            .arg("/NJH")
-            .arg("/NJS");
-
-        if config.conflict_policy == ConflictPolicy::Overwrite {
-            cmd.arg("/IS").arg("/IT");
-        }
-
-        let excludes = config.active_exclude_patterns();
-        if !excludes.is_empty() {
-            cmd.arg("/XD");
-            for pat in &excludes {
-                cmd.arg(pat);
-            }
-            cmd.arg("/XF");
-            for pat in &excludes {
-                cmd.arg(pat);
-            }
-        }
-
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(0x08000000);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动系统 robocopy 失败: {e}"))?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let lang = config.effective_lang();
-        let src_prefix_norm = task
-            .source
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase();
-        let task_source_rel = task.source_rel.clone();
-        let tx_prog = tx.clone();
-        let repaint_prog = Arc::clone(repaint);
-        let stdout_handle = thread::spawn(move || {
-            let Some(mut out) = stdout else { return };
-            let mut buf = [0u8; 512];
-            let mut line_buf: Vec<u8> = Vec::with_capacity(512);
-            let mut last_emit = Instant::now();
-            let mut last_pct: u32 = 0;
-            let mut current_sub: Option<String> = None;
-
-            while let Ok(n) = out.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                for &b in &buf[..n] {
-                    if b == b'\r' || b == b'\n' {
-                        if !line_buf.is_empty() {
-                            if let Some(pct) = extract_latest_percent(&line_buf) {
-                                last_pct = pct;
-                                if last_emit.elapsed() >= Duration::from_millis(80) {
-                                    let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                                    let detail = match lang {
-                                        Lang::Zh => format!("robocopy 当前文件 {}%", pct),
-                                        Lang::En => format!("robocopy current file {}%", pct),
-                                    };
-                                    let _ = tx_prog.send(EngineEvent::TaskProgress {
-                                        item_fraction: frac,
-                                        detail,
-                                        active_sub_rel: current_sub.clone(),
-                                    });
-                                    repaint_prog();
-                                    last_emit = Instant::now();
-                                }
-                            } else {
-                                let decoded = decode_windows_oem(&line_buf);
-                                if let Some(sub_rel) = extract_robocopy_sub_rel(
-                                    &decoded,
-                                    &src_prefix_norm,
-                                    &task_source_rel,
-                                ) {
-                                    if current_sub.as_deref() != Some(sub_rel.as_str()) {
-                                        current_sub = Some(sub_rel);
-                                        if last_emit.elapsed() >= Duration::from_millis(60) {
-                                            let detail = match lang {
-                                                Lang::Zh => {
-                                                    format!("robocopy 当前文件 {}%", last_pct)
-                                                }
-                                                Lang::En => {
-                                                    format!("robocopy current file {}%", last_pct)
-                                                }
-                                            };
-                                            let _ = tx_prog.send(EngineEvent::TaskProgress {
-                                                item_fraction: (last_pct as f32 / 100.0)
-                                                    .clamp(0.0, 1.0),
-                                                detail,
-                                                active_sub_rel: current_sub.clone(),
-                                            });
-                                            repaint_prog();
-                                            last_emit = Instant::now();
-                                        }
-                                    }
-                                }
-                            }
-                            line_buf.clear();
-                        }
-                    } else if line_buf.len() < 2048 {
-                        line_buf.push(b);
-                    }
-                }
-            }
-        });
-
-        let stderr_handle = thread::spawn(move || {
-            let mut err_text = String::new();
-            if let Some(mut err) = stderr {
-                let _ = err.read_to_string(&mut err_text);
-            }
-            err_text
-        });
-
-        let exit_status = loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err("已取消".to_string());
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => thread::sleep(Duration::from_millis(60)),
-                Err(e) => {
-                    let _ = child.kill();
-                    return Err(format!("等待 robocopy 进程出错: {e}"));
-                }
-            }
-        };
-
-        let _ = stdout_handle.join();
-        let err_output = stderr_handle.join().unwrap_or_default();
-
-        // Robocopy exit codes 0..=7 indicate success; >= 8 indicate failure
-        let code = exit_status.code().unwrap_or(16);
-        if code >= 8 {
-            let detail = err_output.trim();
-            return Err(if detail.is_empty() {
-                format!("robocopy 退出码 {code}")
-            } else {
-                format!("robocopy 错误 (码 {code}): {detail}")
-            });
-        }
-
-        Ok(format!("已系统拷贝目录: {}", task.rel_display))
-    }
-
-    #[cfg(not(windows))]
-    {
-        fs::create_dir_all(&task.dest).map_err(|e| format!("创建目标目录失败: {e}"))?;
-
-        let has_rsync = Command::new("rsync")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        let excludes = config.active_exclude_patterns();
-        if !has_rsync && !excludes.is_empty() {
-            let _ = tx.send(EngineEvent::Log(
-                "提示：未找到 rsync，使用内置过滤引擎拷贝目录以应用排除规则。".to_string(),
-            ));
-            copy_dir_filtered(&task.source, &task.dest, &excludes, config, cancel)?;
-            return Ok(format!("已过滤拷贝目录: {}", task.rel_display));
-        }
-
-        let (tool_name, mut cmd) = if has_rsync {
-            let mut c = Command::new("rsync");
-            c.arg("-av");
-            if config.conflict_policy == ConflictPolicy::Overwrite {
-                c.arg("--ignore-times");
-            }
-            for pat in &excludes {
-                c.arg(format!("--exclude={pat}"));
-            }
-            let src_slash = format!("{}/", task.source.to_string_lossy().trim_end_matches('/'));
-            let dst_slash = format!("{}/", task.dest.to_string_lossy().trim_end_matches('/'));
-            c.arg(src_slash).arg(dst_slash);
-            ("rsync", c)
-        } else {
-            let _ = tx.send(EngineEvent::Log(
-                "提示：未找到 rsync，回退到 cp 拷贝目录。".to_string(),
-            ));
-            let mut c = Command::new("cp");
-            if config.conflict_policy == ConflictPolicy::Skip {
-                c.arg("-an");
-            } else {
-                c.arg("-a");
-            }
-            let src_contents = format!("{}/.", task.source.to_string_lossy().trim_end_matches('/'));
-            c.arg(src_contents).arg(&task.dest);
-            ("cp", c)
-        };
-
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动系统 {tool_name} 失败: {e}"))?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let tx_prog = tx.clone();
-        let repaint_prog = Arc::clone(repaint);
-        let task_source_rel = task.source_rel.clone();
-        let tool_label = tool_name.to_string();
-        let stdout_handle = thread::spawn(move || {
-            let Some(out) = stdout else { return };
-            use std::io::BufRead;
-            let reader = std::io::BufReader::new(out);
-            let mut last_emit = Instant::now();
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim().trim_end_matches('/');
-                if trimmed.is_empty()
-                    || trimmed.starts_with("sending ")
-                    || trimmed.starts_with("building ")
-                    || trimmed.starts_with("sent ")
-                    || trimmed.starts_with("total size ")
-                {
-                    continue;
-                }
-                let sub_rel = if task_source_rel.is_empty() {
-                    trimmed.to_string()
-                } else {
-                    format!("{task_source_rel}/{trimmed}")
-                };
-                if last_emit.elapsed() >= Duration::from_millis(80) {
-                    let _ = tx_prog.send(EngineEvent::TaskProgress {
-                        item_fraction: 0.5,
-                        detail: format!("{tool_label}: {trimmed}"),
-                        active_sub_rel: Some(sub_rel),
-                    });
-                    repaint_prog();
-                    last_emit = Instant::now();
-                }
-            }
-        });
-        let stderr_handle = thread::spawn(move || {
-            let mut err_text = String::new();
-            if let Some(mut err) = stderr {
-                let _ = err.read_to_string(&mut err_text);
-            }
-            err_text
-        });
-
-        let _ = tx.send(EngineEvent::TaskProgress {
-            item_fraction: 0.5,
-            detail: format!("系统 {tool_name} 拷贝中..."),
-            active_sub_rel: None,
-        });
-        repaint();
-
-        let exit_status = loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err("已取消".to_string());
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => thread::sleep(Duration::from_millis(60)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(format!("等待 {tool_name} 进程出错: {e}"));
-                }
-            }
-        };
-
-        let _ = stdout_handle.join();
-
-        let err_output = stderr_handle.join().unwrap_or_default();
-        if !exit_status.success() {
-            let detail = err_output.trim();
-            return Err(if detail.is_empty() {
-                format!("{tool_name} 退出码 {:?}", exit_status.code())
-            } else {
-                format!("{tool_name} 错误: {detail}")
-            });
-        }
-
-        Ok(format!("已系统拷贝目录 ({tool_name}): {}", task.rel_display))
-    }
-}
-
-#[cfg(not(windows))]
-fn copy_dir_filtered(
-    src_dir: &Path,
-    dst_dir: &Path,
-    excludes: &[String],
-    config: &AppConfig,
-    cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("已取消".to_string());
-    }
-    fs::create_dir_all(dst_dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
-    let read_dir = fs::read_dir(src_dir).map_err(|e| format!("读取目录失败: {e}"))?;
-
-    for entry in read_dir.flatten() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("已取消".to_string());
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if matches_exclude_pattern(&name, excludes) {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path = dst_dir.join(&name);
-        if ft.is_dir() {
-            copy_dir_filtered(&src_path, &dst_path, excludes, config, cancel)?;
-        } else {
-            if dst_path.exists() && config.conflict_policy == ConflictPolicy::Skip {
-                continue;
-            }
-            let tmp = temp_path_for(&dst_path);
-            let _ = fs::remove_file(&tmp);
-            fs::copy(&src_path, &tmp).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("拷贝文件失败 ({name}): {e}")
-            })?;
-            atomic_replace(
-                &tmp,
-                &dst_path,
-                config.conflict_policy == ConflictPolicy::Overwrite,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn execute_create_dir(task: &CopyTask) -> Result<String, String> {
     fs::create_dir_all(&task.dest).map_err(|e| format!("创建目录失败: {e}"))?;
     Ok(format!("已创建空目录: {}", task.rel_display))
-}
-
-fn temp_path_for(dest: &Path) -> PathBuf {
-    let mut os = dest.as_os_str().to_os_string();
-    os.push(".packcopy.tmp");
-    PathBuf::from(os)
-}
-
-fn atomic_replace(tmp: &Path, dest: &Path, overwrite: bool) -> Result<(), String> {
-    if dest.exists() {
-        if overwrite {
-            // Clear read-only attribute if present (prevents PermissionDenied on Windows)
-            if let Ok(meta) = fs::metadata(dest) {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(dest, perms);
-                }
-            }
-            fs::remove_file(dest).map_err(|e| format!("删除旧文件失败: {e}"))?;
-        } else {
-            let _ = fs::remove_file(tmp);
-            return Err("目标文件已存在".to_string());
-        }
-    }
-    fs::rename(tmp, dest).map_err(|e| format!("重命名临时文件失败: {e}"))
 }
 
 fn execute_copy_file<F>(
@@ -623,6 +297,7 @@ fn execute_copy_file<F>(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<EngineEvent>,
     repaint: &Arc<F>,
+    guard: &crate::validation::OutputGuard,
 ) -> Result<String, String>
 where
     F: Fn() + Send + Sync + 'static,
@@ -631,16 +306,12 @@ where
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
 
-    let tmp_path = temp_path_for(&task.dest);
-    let _ = fs::remove_file(&tmp_path);
-
     let mut src_file = File::open(&task.source).map_err(|e| format!("打开源文件失败: {e}"))?;
     let total_size = src_file
         .metadata()
         .map(|m| m.len())
         .unwrap_or(task.estimated_bytes);
-    let mut dst_file =
-        File::create(&tmp_path).map_err(|e| format!("创建目标临时文件失败: {e}"))?;
+    let (mut dst_file, tmp_path) = crate::output::create(&task.dest)?;
 
     // 4 MiB sequential buffer — friendly for SMR / HDD throughput
     let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -651,7 +322,6 @@ where
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(dst_file);
-            let _ = fs::remove_file(&tmp_path);
             return Err("已取消".to_string());
         }
 
@@ -661,10 +331,9 @@ where
         if n == 0 {
             break;
         }
-        dst_file.write_all(&buf[..n]).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("写入目标文件失败: {e}")
-        })?;
+        dst_file
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入目标文件失败: {e}"))?;
         copied += n as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(60) {
@@ -694,8 +363,12 @@ where
     dst_file.flush().map_err(|e| format!("刷新写入失败: {e}"))?;
     drop(dst_file);
 
-    atomic_replace(
-        &tmp_path,
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
+    guard.check_path(task)?;
+    crate::output::commit(
+        tmp_path,
         &task.dest,
         config.conflict_policy == ConflictPolicy::Overwrite,
     )?;
@@ -713,6 +386,7 @@ fn execute_compress<F>(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<EngineEvent>,
     repaint: &Arc<F>,
+    guard: &crate::validation::OutputGuard,
 ) -> Result<String, String>
 where
     F: Fn() + Send + Sync + 'static,
@@ -724,16 +398,21 @@ where
         .map(|e| e.eq_ignore_ascii_case("zip"))
         .unwrap_or(false);
 
-    if target_is_zip || !is_seven_zip_available(&config.seven_zip_path) {
-        return execute_compress_zip(task, config, cancel, tx, repaint);
+    if target_is_zip {
+        return execute_compress_zip(task, config, cancel, tx, repaint, guard);
     }
 
     if let Some(parent) = task.dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
 
-    let tmp_archive = temp_path_for(&task.dest);
-    let _ = fs::remove_file(&tmp_archive);
+    // 7z needs a non-existent output path, otherwise it tries to update an archive.
+    let staging = tempfile::Builder::new()
+        .prefix(".packcopy-")
+        .tempdir_in(task.dest.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
+    let tmp_archive = tempfile::TempPath::try_from_path(staging.path().join("archive.7z"))
+        .map_err(|e| e.to_string())?;
 
     let mut cmd = Command::new(config.seven_zip_path.trim());
     cmd.arg("a")
@@ -769,7 +448,7 @@ where
         cmd.arg(arg);
     }
 
-    cmd.arg(&tmp_archive)
+    cmd.arg(tmp_archive.as_os_str())
         .arg(&task.source)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -837,7 +516,6 @@ where
             let _ = child.wait();
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
-            let _ = fs::remove_file(&tmp_archive);
             return Err("已取消".to_string());
         }
 
@@ -846,7 +524,6 @@ where
             Ok(None) => thread::sleep(Duration::from_millis(60)),
             Err(e) => {
                 let _ = child.kill();
-                let _ = fs::remove_file(&tmp_archive);
                 return Err(format!("等待 7z 进程出错: {e}"));
             }
         }
@@ -856,7 +533,6 @@ where
     let err_output = stderr_handle.join().unwrap_or_default();
 
     if !exit_status.success() {
-        let _ = fs::remove_file(&tmp_archive);
         let code_desc = match exit_status.code() {
             Some(1) => "警告(部分文件被占用或无权限读取)",
             Some(2) => "致命错误",
@@ -874,16 +550,17 @@ where
         return Err(if detail.is_empty() {
             format!("7z 退出码 {:?} ({code_desc})", exit_status.code())
         } else {
-            format!(
-                "7z 退出码 {:?} ({code_desc}): {detail}",
-                exit_status.code()
-            )
+            format!("7z 退出码 {:?} ({code_desc}): {detail}", exit_status.code())
         });
     }
 
     let compressed_size = fs::metadata(&tmp_archive).map(|m| m.len()).unwrap_or(0);
-    atomic_replace(
-        &tmp_archive,
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
+    guard.check_path(task)?;
+    crate::output::commit(
+        tmp_archive,
         &task.dest,
         config.conflict_policy == ConflictPolicy::Overwrite,
     )?;
@@ -909,36 +586,18 @@ fn execute_compress_zip<F>(
     cancel: &Arc<AtomicBool>,
     tx: &Sender<EngineEvent>,
     repaint: &Arc<F>,
+    guard: &crate::validation::OutputGuard,
 ) -> Result<String, String>
 where
     F: Fn() + Send + Sync + 'static,
 {
-    // If dest was named `.7z` (e.g. from a resumed session when 7z became unavailable), switch to `.zip`
-    let dest_path = if task
-        .dest
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("zip"))
-        .unwrap_or(false)
-    {
-        task.dest.clone()
-    } else {
-        task.dest.with_extension("zip")
-    };
-
-    if dest_path.exists() && config.conflict_policy == ConflictPolicy::Skip {
-        return Ok(format!("跳过已存在: {}", dest_path.display()));
-    }
+    let dest_path = task.dest.clone();
 
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
 
-    let tmp_archive = temp_path_for(&dest_path);
-    let _ = fs::remove_file(&tmp_archive);
-
-    let out_file =
-        File::create(&tmp_archive).map_err(|e| format!("创建 ZIP 临时文件失败: {e}"))?;
+    let (out_file, tmp_archive) = crate::output::create(&dest_path)?;
     let mut zip = ZipWriter::new(out_file);
 
     let level = config.compression_level.min(9);
@@ -958,20 +617,30 @@ where
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "archive".to_string());
-        collect_zip_entries(&task.source, &base_name, &excludes, cancel, &mut files_to_pack);
+        collect_zip_entries(
+            &task.source,
+            &base_name,
+            &excludes,
+            cancel,
+            &mut files_to_pack,
+            &|path| {
+                let _ = tx.send(EngineEvent::LinkSkipped(path));
+            },
+        )?;
     } else {
         let name = task
             .source
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
-        let size = fs::metadata(&task.source).map(|m| m.len()).unwrap_or(0);
+        let size = fs::metadata(&task.source)
+            .map_err(|e| format!("{}: {e}", task.source.display()))?
+            .len();
         files_to_pack.push((task.source.clone(), name, size));
     }
 
     if cancel.load(Ordering::Relaxed) {
         drop(zip);
-        let _ = fs::remove_file(&tmp_archive);
         return Err("已取消".to_string());
     }
 
@@ -989,7 +658,6 @@ where
     for (abs_path, rel_zip_name, file_size) in &files_to_pack {
         if cancel.load(Ordering::Relaxed) {
             drop(zip);
-            let _ = fs::remove_file(&tmp_archive);
             return Err("已取消".to_string());
         }
 
@@ -1017,7 +685,6 @@ where
             if cancel.load(Ordering::Relaxed) {
                 drop(src);
                 drop(zip);
-                let _ = fs::remove_file(&tmp_archive);
                 return Err("已取消".to_string());
             }
             let n = src
@@ -1062,8 +729,12 @@ where
     drop(out_file);
 
     let compressed_size = fs::metadata(&tmp_archive).map(|m| m.len()).unwrap_or(0);
-    atomic_replace(
-        &tmp_archive,
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
+    guard.check_path(task)?;
+    crate::output::commit(
+        tmp_archive,
         &dest_path,
         config.conflict_policy == ConflictPolicy::Overwrite,
     )?;
@@ -1080,7 +751,10 @@ where
         format_bytes(compressed_size)
     };
 
-    Ok(format!("已 ZIP 压缩: {} [{}]", task.rel_display, ratio_note))
+    Ok(format!(
+        "已 ZIP 压缩: {} [{}]",
+        task.rel_display, ratio_note
+    ))
 }
 
 fn collect_zip_entries(
@@ -1089,115 +763,48 @@ fn collect_zip_entries(
     excludes: &[String],
     cancel: &Arc<AtomicBool>,
     out: &mut Vec<(PathBuf, String, u64)>,
-) {
+    skipped_link: &dyn Fn(PathBuf),
+) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
-        return;
+        return Err("已取消".into());
     }
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = read_dir.flatten().collect();
+    let mut entries = fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
-
     if entries.is_empty() {
         out.push((dir.to_path_buf(), format!("{prefix}/"), 0));
-        return;
     }
-
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
-            return;
+            return Err("已取消".into());
         }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches_exclude_pattern(&name, excludes) {
             continue;
         }
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !excludes.is_empty() && matches_exclude_pattern(&name, excludes) {
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if crate::validation::is_link(&meta) {
+            skipped_link(path);
             continue;
         }
         let rel = format!("{prefix}/{name}");
-        if ft.is_dir() {
-            collect_zip_entries(&path, &rel, excludes, cancel, out);
+        if meta.is_dir() {
+            collect_zip_entries(&path, &rel, excludes, cancel, out, skipped_link)?;
         } else {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push((path, rel, len));
+            out.push((path, rel, meta.len()));
         }
     }
-}
-
-#[cfg(windows)]
-fn decode_windows_oem(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    const CP_OEMCP: u32 = 1;
-    extern "system" {
-        fn MultiByteToWideChar(
-            code_page: u32,
-            flags: u32,
-            mb_str: *const u8,
-            mb_len: i32,
-            wc_str: *mut u16,
-            wc_len: i32,
-        ) -> i32;
-    }
-    unsafe {
-        let needed = MultiByteToWideChar(
-            CP_OEMCP,
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            std::ptr::null_mut(),
-            0,
-        );
-        if needed <= 0 {
-            return String::from_utf8_lossy(bytes).to_string();
-        }
-        let mut wide = vec![0u16; needed as usize];
-        let written = MultiByteToWideChar(
-            CP_OEMCP,
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            wide.as_mut_ptr(),
-            needed,
-        );
-        if written <= 0 {
-            return String::from_utf8_lossy(bytes).to_string();
-        }
-        String::from_utf16_lossy(&wide[..written as usize])
-    }
-}
-
-#[cfg(windows)]
-fn extract_robocopy_sub_rel(
-    line: &str,
-    src_prefix_lower: &str,
-    task_source_rel: &str,
-) -> Option<String> {
-    let norm = line.replace('\\', "/");
-    let lower = norm.to_lowercase();
-    let idx = lower.find(src_prefix_lower)?;
-    let after = &norm[idx + src_prefix_lower.len()..];
-    let rel = after.trim().trim_matches('/');
-    if rel.is_empty() {
-        return None;
-    }
-    if task_source_rel.is_empty() {
-        Some(rel.to_string())
-    } else {
-        Some(format!("{task_source_rel}/{rel}"))
-    }
+    Ok(())
 }
 
 fn extract_latest_percent(bytes: &[u8]) -> Option<u32> {
     for i in (0..bytes.len()).rev() {
         if bytes[i] == b'%' {
-            // Support both integer ("42%") and decimal ("42.5%") percentages (e.g. robocopy)
+            // Support both integer ("42%") and decimal ("42.5%") percentages
             let mut end = i;
             let mut start = i;
             let mut saw_dot = false;
@@ -1243,7 +850,11 @@ mod tests {
 
         // Regression test: Chinese / non-UTF8 bytes mixed with progress never panic
         let mut mixed = Vec::new();
-        mixed.extend_from_slice("  0% + backup\\中文技术资料目录\\长文件名测试".repeat(20).as_bytes());
+        mixed.extend_from_slice(
+            "  0% + backup\\中文技术资料目录\\长文件名测试"
+                .repeat(20)
+                .as_bytes(),
+        );
         mixed.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]); // raw GBK bytes
         mixed.extend_from_slice(b"\r 67% + file.bin");
         let drop_n = mixed.len() - 64;
@@ -1259,7 +870,11 @@ mod tests {
         let dst = base.join("dst");
         fs::create_dir_all(src.join("cold_dir")).unwrap();
         fs::create_dir_all(src.join("hot_dir")).unwrap();
-        fs::write(src.join("cold_dir/a.txt"), "hello cold archive ".repeat(200)).unwrap();
+        fs::write(
+            src.join("cold_dir/a.txt"),
+            "hello cold archive ".repeat(200),
+        )
+        .unwrap();
         fs::write(src.join("hot_dir/b.txt"), "hello hot file").unwrap();
 
         let mut tree = scan_source_root(&src).unwrap();
@@ -1275,7 +890,7 @@ mod tests {
         let config = AppConfig::default();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        execute_tasks(tasks, config, cancel, tx, || {});
+        execute_tasks(&tasks, (&src, &dst, &tasks), config, cancel, tx, || {});
 
         let mut finished_ok = false;
         while let Ok(ev) = rx.try_recv() {
@@ -1311,7 +926,11 @@ mod tests {
         let src = base.join("src");
         let dst = base.join("dst");
         fs::create_dir_all(src.join("cold_dir/nested")).unwrap();
-        fs::write(src.join("cold_dir/nested/doc.txt"), "zip fallback test ".repeat(100)).unwrap();
+        fs::write(
+            src.join("cold_dir/nested/doc.txt"),
+            "zip fallback test ".repeat(100),
+        )
+        .unwrap();
 
         let mut tree = scan_source_root(&src).unwrap();
         tree[0].set_compress_only(true);
@@ -1327,7 +946,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        execute_tasks(tasks, config, cancel, tx, || {});
+        execute_tasks(&tasks, (&src, &dst, &tasks), config, cancel, tx, || {});
 
         let mut finished_ok = false;
         let mut saw_progress = false;
@@ -1400,7 +1019,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        execute_tasks(tasks, config, cancel, tx, || {});
+        execute_tasks(&tasks, (&src, &dst, &tasks), config, cancel, tx, || {});
 
         while let Ok(ev) = rx.try_recv() {
             if let EngineEvent::AllFinished { failed, .. } = ev {
@@ -1412,7 +1031,9 @@ mod tests {
         let file = File::open(dst.join("proj_zip.zip")).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         assert!(archive.by_name("proj_zip/src/main.rs").is_ok());
-        assert!(archive.by_name("proj_zip/node_modules/pkg/index.js").is_err());
+        assert!(archive
+            .by_name("proj_zip/node_modules/pkg/index.js")
+            .is_err());
         assert!(archive.by_name("proj_zip/debug.tmp").is_err());
 
         // Verify OS directory copy excluded node_modules
@@ -1420,5 +1041,395 @@ mod tests {
         assert!(!dst.join("proj_copy/node_modules").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skip_preserves_existing_files_with_or_without_expansion() {
+        let base = tempfile::tempdir().unwrap();
+        let src = base.path().join("src");
+        fs::create_dir_all(src.join("folder")).unwrap();
+        fs::write(src.join("folder/data"), "different source").unwrap();
+        fs::write(src.join("folder/new"), "created").unwrap();
+        let mut nodes = scan_source_root(&src).unwrap();
+        for expanded in [false, true] {
+            if expanded {
+                nodes[0].ensure_children_loaded(&src);
+            }
+            let dst = base.path().join(expanded.to_string());
+            fs::create_dir_all(dst.join("folder")).unwrap();
+            fs::write(dst.join("folder/data"), "old").unwrap();
+            fs::write(dst.join("folder/new.packcopy.tmp"), "user").unwrap();
+            let tasks = build_copy_plan(&nodes, &dst, "zip");
+            let (tx, rx) = mpsc::channel();
+            execute_tasks(
+                &tasks,
+                (&src, &dst, &tasks),
+                AppConfig::default(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                || {},
+            );
+            assert!(rx
+                .iter()
+                .any(|e| matches!(e, EngineEvent::AllFinished { failed: 0, .. })));
+            assert_eq!(fs::read_to_string(dst.join("folder/data")).unwrap(), "old");
+            assert_eq!(
+                fs::read_to_string(dst.join("folder/new")).unwrap(),
+                "created"
+            );
+            assert_eq!(
+                fs::read_to_string(dst.join("folder/new.packcopy.tmp")).unwrap(),
+                "user"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_errors_are_propagated_and_staging_is_cleaned() {
+        let base = tempfile::tempdir().unwrap();
+        let src = base.path().join("src");
+        let dst = base.path().join("dst");
+        fs::create_dir_all(src.join("A")).unwrap();
+        let mut nodes = scan_source_root(&src).unwrap();
+        nodes[0].set_compress_only(true);
+        let tasks = build_copy_plan(&nodes, &dst, "zip");
+        fs::remove_dir(src.join("A")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(
+            collect_zip_entries(&src.join("A"), "A", &[], &cancel, &mut Vec::new(), &|_| {})
+                .is_err()
+        );
+        let (tx, rx) = mpsc::channel();
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            AppConfig::default(),
+            cancel,
+            tx,
+            || {},
+        );
+        assert!(rx.iter().any(|e| matches!(
+            e,
+            EngineEvent::AllFinished {
+                failed: 1,
+                succeeded: 0,
+                ..
+            }
+        )));
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn resume_repairs_missing_children_without_overwriting_existing_ones() {
+        use crate::session::{RunOptions, SavedSession};
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("out");
+        fs::create_dir_all(src.join("a/deep")).unwrap();
+        fs::create_dir_all(dst.join("a")).unwrap();
+        fs::write(src.join("a/deep/missing"), "restored").unwrap();
+        fs::write(src.join("a/keep"), "source").unwrap();
+        fs::write(dst.join("a/keep"), "user edit").unwrap();
+        fs::write(src.join("pending"), "new").unwrap();
+        fs::write(dst.join("pending"), "old").unwrap();
+        let config = AppConfig {
+            conflict_policy: ConflictPolicy::Overwrite,
+            ..Default::default()
+        };
+        let tree = scan_source_root(&src).unwrap();
+        let tasks = build_copy_plan(&tree, &dst, "zip");
+        let mut saved = SavedSession::capture_from_tree(
+            "s",
+            "d",
+            &tree,
+            &std::collections::HashSet::from(["a".into()]),
+            true,
+            tasks,
+        );
+        saved.run_options = Some(RunOptions::capture(&config));
+        assert_eq!(saved.resume_policy(), ConflictPolicy::Overwrite);
+        assert!(saved.verified_completed().is_empty());
+        saved.mark_repairs();
+        // Another interruption before a repair finishes must not lose Skip.
+        saved.completed_paths.clear();
+        let mut saved: SavedSession =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        saved.mark_repairs();
+        let tasks = &saved.saved_tasks;
+        let (tx, rx) = mpsc::channel();
+        execute_tasks(
+            tasks,
+            (&src, &dst, tasks),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        assert!(rx.iter().any(|e| matches!(
+            e,
+            EngineEvent::AllFinished {
+                failed: 0,
+                succeeded: 2,
+                ..
+            }
+        )));
+        assert_eq!(
+            fs::read_to_string(dst.join("a/deep/missing")).unwrap(),
+            "restored"
+        );
+        assert_eq!(fs::read_to_string(dst.join("a/keep")).unwrap(), "user edit");
+        assert_eq!(fs::read_to_string(dst.join("pending")).unwrap(), "new");
+    }
+
+    #[test]
+    fn legacy_skip_does_not_report_same_length_partial_file_as_complete() {
+        use crate::session::SavedSession;
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("out");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        fs::create_dir_all(dst.join("dir")).unwrap();
+        fs::write(src.join("dir/big"), vec![1u8; 8 * 1024 * 1024]).unwrap();
+        let path = dst.join("dir/big");
+        // Legacy direct writes can leave the full length but only a valid prefix.
+        let mut old = File::create(&path).unwrap();
+        old.set_len(8 * 1024 * 1024).unwrap();
+        old.write_all(&[1; 4096]).unwrap();
+        drop(old);
+        let nodes = scan_source_root(&src).unwrap();
+        let mut saved = SavedSession::capture_from_tree(
+            "src",
+            "dst",
+            &nodes,
+            &Default::default(),
+            true,
+            build_copy_plan(&nodes, &dst, "zip"),
+        );
+        saved.mark_repairs();
+        let tasks = &saved.saved_tasks;
+        let (tx, rx) = mpsc::channel();
+        execute_tasks(
+            tasks,
+            (&src, &dst, tasks),
+            AppConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        assert!(rx.iter().any(|e| matches!(
+            e,
+            EngineEvent::AllFinished {
+                failed: 1,
+                succeeded: 0,
+                ..
+            }
+        )));
+        assert_eq!(fs::read(&path).unwrap()[4096], 0);
+    }
+
+    #[test]
+    fn repeated_mid_file_cancellation_never_publishes_partial_data() {
+        use std::sync::Mutex;
+        let base = tempfile::tempdir().unwrap();
+        let src = base.path().join("source");
+        let dst = base.path().join("destination");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        fs::create_dir_all(dst.join("dir")).unwrap();
+        let big = src.join("dir/big");
+        let target = dst.join("dir/big");
+        let mut file = File::create(&big).unwrap();
+        for byte in 1..=32 {
+            file.write_all(&vec![byte; 1024 * 1024]).unwrap();
+        }
+        drop(file);
+        let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Overwrite] {
+            if policy == ConflictPolicy::Overwrite {
+                fs::write(&target, "previous").unwrap();
+            }
+            for _ in 0..2 {
+                let (tx, rx) = mpsc::channel();
+                let receiver = Arc::new(Mutex::new(rx));
+                let events = receiver.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let stop = cancel.clone();
+                execute_tasks(
+                    &tasks,
+                    (&src, &dst, &tasks),
+                    AppConfig {
+                        conflict_policy: policy,
+                        ..Default::default()
+                    },
+                    cancel.clone(),
+                    tx,
+                    move || {
+                        for event in events.lock().unwrap().try_iter() {
+                            if let EngineEvent::TaskProgress { item_fraction, .. } = event {
+                                if item_fraction > 0. && item_fraction < 1. {
+                                    stop.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    },
+                );
+                assert!(
+                    cancel.load(Ordering::Relaxed),
+                    "must interrupt an actual partial transfer"
+                );
+                if policy == ConflictPolicy::Skip {
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(fs::read(&target).unwrap(), b"previous");
+                }
+                assert_eq!(
+                    fs::read_dir(dst.join("dir")).unwrap().count(),
+                    usize::from(policy == ConflictPolicy::Overwrite)
+                );
+            }
+            let (tx, rx) = mpsc::channel();
+            execute_tasks(
+                &tasks,
+                (&src, &dst, &tasks),
+                AppConfig {
+                    conflict_policy: policy,
+                    ..Default::default()
+                },
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                || {},
+            );
+            assert!(rx.iter().any(|e| matches!(
+                e,
+                EngineEvent::AllFinished {
+                    failed: 0,
+                    succeeded: 1,
+                    ..
+                }
+            )));
+            assert_eq!(fs::read(&target).unwrap(), fs::read(&big).unwrap());
+        }
+    }
+
+    #[test]
+    fn abrupt_exit_keeps_partial_bytes_off_final_path() {
+        const CHILD: &str = "PACKCOPY_TEST_EXIT_DURING_COPY";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let src = PathBuf::from(&root).join("src");
+            let dst = PathBuf::from(&root).join("dst");
+            let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+            let (tx, rx) = mpsc::channel();
+            let receiver = std::sync::Mutex::new(rx);
+            execute_tasks(
+                &tasks,
+                (&src, &dst, &tasks),
+                AppConfig::default(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                move || {
+                    for e in receiver.lock().unwrap().try_iter() {
+                        if matches!(e,EngineEvent::TaskProgress{item_fraction,..} if item_fraction>0. && item_fraction<1.)
+                        {
+                            // No unwinding or TempPath cleanup, like a killed worker.
+                            std::process::exit(91);
+                        }
+                    }
+                },
+            );
+            panic!("copy never reached the interruption point");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        fs::create_dir_all(dst.join("dir")).unwrap();
+        fs::write(src.join("dir/existing"), "do not overwrite").unwrap();
+        fs::write(dst.join("dir/existing"), "user data").unwrap();
+        let mut f = File::create(src.join("dir/file")).unwrap();
+        let block = vec![0x47; 1024 * 1024];
+        for _ in 0..32 {
+            f.write_all(&block).unwrap();
+        }
+        drop(f);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::tests::abrupt_exit_keeps_partial_bytes_off_final_path",
+            ])
+            .env(CHILD, temp.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(91));
+        assert!(!dst.join("dir/file").exists());
+        let nodes = scan_source_root(&src).unwrap();
+        let tasks = build_copy_plan(&nodes, &dst, "zip");
+        let (tx, rx) = mpsc::channel();
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            AppConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        assert!(rx.iter().any(|e| matches!(
+            e,
+            EngineEvent::AllFinished {
+                failed: 0,
+                succeeded: 1,
+                ..
+            }
+        )));
+        assert_eq!(fs::read(dst.join("dir/existing")).unwrap(), b"user data");
+        let mut out = File::open(dst.join("dir/file")).unwrap();
+        assert_eq!(out.metadata().unwrap().len(), 32 * 1024 * 1024);
+        let mut copied = vec![0; block.len()];
+        for _ in 0..32 {
+            out.read_exact(&mut copied).unwrap();
+            assert!(copied == block);
+        }
+    }
+
+    #[test]
+    fn small_file_tree_preserves_every_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        let count = if std::env::var_os("PACKCOPY_LARGE_TEST").is_some() {
+            2000
+        } else {
+            64
+        };
+        fs::create_dir_all(src.join("folder")).unwrap();
+        for i in 0..count {
+            fs::write(src.join("folder").join(i.to_string()), i.to_string()).unwrap();
+        }
+        let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+        for phase in ["new", "skip"] {
+            let (tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            execute_tasks(
+                &tasks,
+                (&src, &dst, &tasks),
+                AppConfig::default(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                || {},
+            );
+            assert!(rx.iter().any(|e| matches!(
+                e,
+                EngineEvent::AllFinished {
+                    failed: 0,
+                    succeeded: 1,
+                    ..
+                }
+            )));
+            println!("{phase} {count} files in {:?}", start.elapsed());
+        }
+        for i in 0..count {
+            assert_eq!(
+                fs::read_to_string(dst.join("folder").join(i.to_string())).unwrap(),
+                i.to_string()
+            );
+        }
     }
 }

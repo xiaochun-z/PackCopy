@@ -1,6 +1,89 @@
 use crate::engine::{CopyTask, TaskKind};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SelectionState {
+    pub expanded_paths: Vec<String>,
+    pub unselected_paths: Vec<String>,
+    pub compressed_paths: Vec<String>,
+}
+
+impl SelectionState {
+    /// Re-applies saved expand/select/compress choices onto a freshly scanned shallow tree.
+    pub fn apply_to_tree(&self, source_root: &Path, nodes: &mut [FileNode]) {
+        let expanded: HashSet<&str> = self.expanded_paths.iter().map(|s| s.as_str()).collect();
+        let unselected: HashSet<&str> = self.unselected_paths.iter().map(|s| s.as_str()).collect();
+        let compressed: HashSet<&str> = self.compressed_paths.iter().map(|s| s.as_str()).collect();
+        // Children can have overrides even if their ancestors are collapsed.
+        let mut load = expanded.clone();
+        for path in expanded.iter().chain(&unselected).chain(&compressed) {
+            let mut current = *path;
+            while let Some((parent, _)) = current.rsplit_once('/') {
+                load.insert(parent);
+                current = parent;
+            }
+        }
+        apply_recursive(
+            source_root,
+            nodes,
+            &load,
+            &expanded,
+            &unselected,
+            &compressed,
+        );
+    }
+}
+
+fn apply_recursive(
+    source_root: &Path,
+    nodes: &mut [FileNode],
+    load: &HashSet<&str>,
+    expanded: &HashSet<&str>,
+    unselected: &HashSet<&str>,
+    compressed: &HashSet<&str>,
+) {
+    for node in nodes {
+        let key = normalize_rel_path(&node.rel_path);
+        if unselected.contains(key.as_str()) {
+            node.selected = false;
+            node.compress = false;
+        } else if compressed.contains(key.as_str()) {
+            node.selected = true;
+            node.compress = true;
+        }
+        if node.is_dir && load.contains(key.as_str()) {
+            node.ensure_children_loaded(source_root);
+            node.expanded = expanded.contains(key.as_str());
+            if !node.children_loaded {
+                let prefix = format!("{key}/");
+                let below = |set: &HashSet<&str>| {
+                    set.iter()
+                        .filter(|p| p.starts_with(&prefix))
+                        .map(|p| p.to_string())
+                        .collect()
+                };
+                node.deferred = Some(Box::new(SelectionState {
+                    expanded_paths: below(expanded),
+                    unselected_paths: below(unselected),
+                    compressed_paths: below(compressed),
+                }));
+                continue;
+            }
+            apply_recursive(
+                source_root,
+                &mut node.children,
+                load,
+                expanded,
+                unselected,
+                compressed,
+            );
+            node.sync_selection();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FileNode {
@@ -8,11 +91,14 @@ pub struct FileNode {
     pub path: PathBuf,
     pub rel_path: PathBuf,
     pub is_dir: bool,
+    pub is_link: bool,
     pub size: Option<u64>,
     pub selected: bool,
     pub compress: bool,
     pub expanded: bool,
     pub children_loaded: bool,
+    pub load_error: Option<String>,
+    pub deferred: Option<Box<SelectionState>>,
     pub children: Vec<FileNode>,
 }
 
@@ -25,6 +111,12 @@ pub struct SelectionSummary {
 impl FileNode {
     pub fn set_selected_recursive(&mut self, value: bool) {
         self.selected = value;
+        if let Some(pending) = &mut self.deferred {
+            pending.unselected_paths.clear();
+            if !value {
+                pending.compressed_paths.clear();
+            }
+        }
         if !value {
             self.compress = false;
         }
@@ -47,8 +139,42 @@ impl FileNode {
         if !self.is_dir || self.children_loaded {
             return;
         }
-        self.children = scan_dir_one_level(root, &self.path, self.selected);
-        self.children_loaded = true;
+        match scan_dir_one_level(root, &self.path, self.selected) {
+            Ok(children) => {
+                self.children = children;
+                self.children_loaded = true;
+                self.load_error = None;
+                if let Some(pending) = self.deferred.take() {
+                    pending.apply_to_tree(root, &mut self.children);
+                    self.sync_selection();
+                }
+            }
+            Err(err) => self.load_error = Some(err),
+        }
+    }
+
+    pub fn sync_selection(&mut self) {
+        if !self.compress && !self.children.is_empty() {
+            self.selected = self.children.iter().any(|c| c.selected);
+        }
+    }
+
+    pub fn partially_selected(&self) -> bool {
+        self.selected
+            && !self.compress
+            && self
+                .children
+                .iter()
+                .any(|c| !c.selected || c.partially_selected())
+    }
+
+    pub fn scan_error(&self) -> Option<&str> {
+        if !self.selected || self.compress {
+            return None;
+        }
+        self.load_error
+            .as_deref()
+            .or_else(|| self.children.iter().find_map(Self::scan_error))
     }
 
     /// Returns true if children are loaded, there is at least one direct subdir,
@@ -101,6 +227,9 @@ impl FileNode {
 
     /// Clear compression flags on all loaded descendants.
     pub fn clear_children_compress(&mut self) {
+        if let Some(pending) = &mut self.deferred {
+            pending.compressed_paths.clear();
+        }
         for child in &mut self.children {
             child.compress = false;
             child.clear_children_compress();
@@ -116,34 +245,41 @@ pub fn scan_source_root(root: &Path) -> Result<Vec<FileNode>, String> {
     if !root.is_dir() {
         return Err(format!("源路径不是文件夹: {}", root.display()));
     }
-    Ok(scan_dir_one_level(root, root, true))
+    scan_dir_one_level(root, root, true)
 }
 
-fn scan_dir_one_level(root: &Path, dir: &Path, default_selected: bool) -> Vec<FileNode> {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
+fn scan_dir_one_level(
+    root: &Path,
+    dir: &Path,
+    default_selected: bool,
+) -> Result<Vec<FileNode>, String> {
+    let read_dir = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
     let mut nodes = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in read_dir {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         let rel_path = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
 
-        let is_dir = meta.is_dir();
+        let is_link = crate::validation::is_link(&meta);
+        let is_dir = meta.is_dir() && !is_link;
         nodes.push(FileNode {
             name,
             path,
             rel_path,
             is_dir,
+            is_link,
             size: if is_dir { None } else { Some(meta.len()) },
             selected: default_selected,
             compress: false,
             expanded: false,
             children_loaded: false,
+            load_error: None,
+            deferred: None,
             children: Vec::new(),
         });
     }
@@ -154,7 +290,7 @@ fn scan_dir_one_level(root: &Path, dir: &Path, default_selected: bool) -> Vec<Fi
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
-    nodes
+    Ok(nodes)
 }
 
 pub fn count_dest_entries(dest: &Path) -> usize {
@@ -169,7 +305,7 @@ pub fn count_dest_entries(dest: &Path) -> usize {
 /// Builds the high-level plan from the UI tree without touching the filesystem.
 /// `archive_ext` should be `"7z"` when 7-Zip is available, or `"zip"` for built-in ZIP fallback.
 /// Unloaded folders that are marked for plain copy become `TaskKind::CopyDir`
-/// and are copied directly by the OS native tool on the background worker thread.
+/// and are streamed one file at a time on the background worker thread.
 pub fn build_copy_plan(nodes: &[FileNode], dest_root: &Path, archive_ext: &str) -> Vec<CopyTask> {
     let mut tasks = Vec::new();
     collect_tasks(nodes, dest_root, archive_ext, &mut tasks);
@@ -188,6 +324,9 @@ fn collect_tasks(
 ) {
     for node in nodes {
         if !node.selected {
+            if node.children_loaded {
+                collect_tasks(&node.children, dest_root, archive_ext, tasks);
+            }
             continue;
         }
         let source_rel = normalize_rel_path(&node.rel_path);
@@ -206,6 +345,8 @@ fn collect_tasks(
                 rel_display,
                 source_rel,
                 kind: TaskKind::Compress,
+                repair_only: false,
+                verify_legacy: false,
                 estimated_bytes: node.size.unwrap_or(0),
             });
         } else if node.is_dir {
@@ -217,6 +358,8 @@ fn collect_tasks(
                         rel_display: node.rel_path.to_string_lossy().to_string(),
                         source_rel,
                         kind: TaskKind::CreateDir,
+                        repair_only: false,
+                        verify_legacy: false,
                         estimated_bytes: 0,
                     });
                 } else {
@@ -230,6 +373,8 @@ fn collect_tasks(
                     rel_display: node.rel_path.to_string_lossy().to_string(),
                     source_rel,
                     kind: TaskKind::CopyDir,
+                    repair_only: false,
+                    verify_legacy: false,
                     estimated_bytes: 0,
                 });
             }
@@ -240,6 +385,8 @@ fn collect_tasks(
                 rel_display: node.rel_path.to_string_lossy().to_string(),
                 source_rel,
                 kind: TaskKind::CopyFile,
+                repair_only: false,
+                verify_legacy: false,
                 estimated_bytes: node.size.unwrap_or(0),
             });
         }
@@ -340,5 +487,23 @@ mod tests {
         assert!(!nodes[0].expanded);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reselect_child_after_parent_is_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("A")).unwrap();
+        fs::write(root.join("A/a"), "a").unwrap();
+        fs::write(root.join("A/b"), "b").unwrap();
+        let mut nodes = scan_source_root(root).unwrap();
+        nodes[0].ensure_children_loaded(root);
+        nodes[0].set_selected_recursive(false);
+        nodes[0].children[1].set_selected_recursive(true);
+        nodes[0].sync_selection();
+        assert!(nodes[0].partially_selected());
+        let tasks = build_copy_plan(&nodes, root, "zip");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].source_rel, "A/b");
     }
 }

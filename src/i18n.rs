@@ -56,7 +56,9 @@ pub fn detect_system_lang() -> Lang {
             {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
-                    let trimmed = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+                    let trimmed = line
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
                     if !trimmed.is_empty() {
                         return parse_locale_str(trimmed);
                     }
@@ -185,6 +187,10 @@ pub struct Strings {
     pub settings_cancel_btn: &'static str,
     pub settings_saved_banner: &'static str,
 
+    pub err_rescan: &'static str,
+    pub err_conflict: &'static str,
+    pub err_missing_7z: &'static str,
+    pub err_save: &'static str,
     pub err_select_source: &'static str,
     pub err_select_dest: &'static str,
     pub err_nested_dest: &'static str,
@@ -306,6 +312,10 @@ pub const EN: Strings = Strings {
     settings_cancel_btn: "Cancel",
     settings_saved_banner: "Settings saved.",
 
+    err_rescan: "Scan the selected source before starting.",
+    err_conflict: "Conflicting output path:",
+    err_missing_7z: "7-Zip is required for this saved plan.",
+    err_save: "Cannot save resume information.",
     err_select_source: "Please select a source folder first.",
     err_select_dest: "Please select a destination folder first.",
     err_nested_dest: "Destination cannot be the source folder itself or inside it.",
@@ -427,6 +437,10 @@ pub const ZH: Strings = Strings {
     settings_cancel_btn: "取消",
     settings_saved_banner: "设置已保存。",
 
+    err_rescan: "请先扫描当前源目录。",
+    err_conflict: "多个任务的目标路径冲突",
+    err_missing_7z: "此计划需要 7-Zip，请检查设置后重试。",
+    err_save: "无法保存续传信息。",
     err_select_source: "请先选择源目录",
     err_select_dest: "请先选择目标目录",
     err_nested_dest: "目标目录不能是源目录本身或其子目录（会导致无限递归拷贝）。",

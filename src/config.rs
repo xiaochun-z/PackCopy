@@ -33,14 +33,17 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: LanguageSetting::Auto,
-            seven_zip_path: detect_seven_zip().unwrap_or_else(|| default_seven_zip_name().to_string()),
+            seven_zip_path: detect_seven_zip()
+                .unwrap_or_else(|| default_seven_zip_name().to_string()),
             compression_level: 5,
             solid_archive: true,
             multithread: true,
             max_memory_percent: 50,
             extra_args: String::new(),
             exclude_enabled: false,
-            exclude_patterns: "node_modules\n.venv\n__pycache__\n$RECYCLE.BIN\nSystem Volume Information".to_string(),
+            exclude_patterns:
+                "node_modules\n.venv\n__pycache__\n$RECYCLE.BIN\nSystem Volume Information"
+                    .to_string(),
             conflict_policy: ConflictPolicy::Skip,
             last_source: String::new(),
             last_dest: String::new(),
@@ -115,7 +118,8 @@ pub fn is_seven_zip_available(path: &str) -> bool {
 }
 
 pub fn config_file_path() -> Option<PathBuf> {
-    ProjectDirs::from("com", "packcopy", "packcopy").map(|dirs| dirs.config_dir().join("config.json"))
+    ProjectDirs::from("com", "packcopy", "packcopy")
+        .map(|dirs| dirs.config_dir().join("config.json"))
 }
 
 impl AppConfig {
@@ -160,12 +164,9 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| format!("写入配置临时文件失败: {e}"))?;
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path).map_err(|e| format!("保存配置文件失败: {e}"))?;
-        Ok(())
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
+        crate::output::save_json(&path, &json)
     }
 }
 

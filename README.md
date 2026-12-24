@@ -15,18 +15,23 @@ A lightweight, cross-platform **native desktop GUI** file copy tool written in R
   - One-click **toggle** button & right-click context menu on any folder to compress all direct subfolders individually (e.g., `backup/2025-11-05.7z`, `backup/2025-11-10.7z`, ...).
 - **SMR-Friendly Sequential Execution & Safety**:
   - Executes tasks sequentially (no competing disk IO) with OS sleep inhibition (`SetThreadExecutionState` on Windows, `caffeinate` on macOS, `systemd-inhibit` on Linux).
-  - Whole-directory plain copies delegate directly to OS native tools (`robocopy` on Windows, `rsync -a` with filtered Rust fallback on Linux/macOS) — no slow upfront recursive pre-scan.
-  - Single-file copies and archives write directly into the destination directory as `<target>.packcopy.tmp` and atomically rename on completion (< 1 ms, zero cross-drive temp copy). Cancelling kills child processes and removes `.packcopy.tmp` cleanly.
-  - Prevents accidental self/nested copy (`dest` inside `source`).
+  - PackCopy walks plain directories once and stages each file beside its destination. Windows uses the native `CopyFileExW` API and Unix uses buffered I/O. No recursive destination scan or whole-directory copy subprocess is needed.
+  - Each file or archive is published only after its copy finishes. Cancel leaves existing outputs intact. Resume starts the interrupted file from the beginning. A killed process can leave an orphan `.packcopy-*.tmp` file, which is never mistaken for a completed output.
+  - Plain copies and the built-in ZIP backend skip source links and Windows reparse points, with paths in the log and a count in the summary. Directory copies inspect destination entries only when encountered in the source. Unrelated destination links do not block a merge.
+  - Plan validation runs before replacing the previous session. Output aliases, destinations inside the source, and paths escaping the selected destination are rejected. The worker rechecks the affected paths during copying. Do not change links or mount points during a run.
+  - This is a content migration tool. It does not guarantee replication of ownership, ACLs, extended attributes or directory metadata.
 - **7-Zip Primary + Pure-Rust ZIP Fallback**:
   - Uses local `7z` when available (configurable path with auto-detection, compression level `0`–`9` default `5`, solid archive `-ms=on`, multithreading `-mmt=on`, memory cap `-mmemuse=p50`, UTF-8 stderr error capture `-bse2 -sccUTF-8`).
   - Automatically falls back to pure-Rust ZIP (`deflate` + automatic ZIP64 for > 4 GB files) when `7z` is unavailable — zero external dependencies on Windows, Linux, and macOS.
 - **Global Exclude Rules (All Backends)**:
-  - Wildcard & name-based exclusions (e.g., `node_modules`, `target`, `.venv`, `*.tmp`, `$RECYCLE.BIN`) with one-click presets, uniformly applied across `7z`, built-in `ZIP`, `robocopy`, `rsync`, and single-file copy.
+  - Wildcard & name-based exclusions (e.g., `node_modules`, `target`, `.venv`, `*.tmp`, `$RECYCLE.BIN`) with one-click presets, uniformly applied across `7z`, built-in `ZIP`, directory copies and single-file copies.
 - **Session Persistence & Visual Progress**:
   - Persists source/dest paths, expanded folders, selection/compression flags, task queue, and completed items to `last_session.json`.
   - Live row states: **In Progress** (amber highlight + live %), **Completed** (green, persisted across restarts), **Failed** (red), **Pending**.
-  - One-click **Resume** banner on startup if a previous run was interrupted.
+  - **Resume** shows the saved destination and conflict policy. Pending tasks retain the saved conflict and exclusion settings. Previously completed directories are revisited in Skip mode to restore missing files while preserving later edits. New Skip runs leave existing files unchanged. When resuming an unfinished directory from an older direct-write session, Skip compares existing files byte for byte. A mismatch fails the task and preserves both copies. Check the reported file and move the questionable destination aside before retrying.
+  - Progress updates share the task plan and batch JSON writes on a background thread at most once every two seconds. Startup, completion, cancellation and normal shutdown save immediately. An abrupt exit can leave the latest tasks unrecorded.
+  - Selection and compression choices survive a failed directory load and are reapplied on retry. Unix directory copies retain regular file mode bits and modification times. Individual file and ZIP outputs respect the process umask. Session and configuration files remain private.
+  - Plans created before run settings were recorded are retried with Skip and the current exclusion settings. New plans can fall back to ZIP. Resuming a pending 7z archive requires 7-Zip to preserve the planned filename.
 
 ---
 
@@ -39,6 +44,9 @@ packcopy/
 │   ├── app.rs         # PackCopyApp (eframe::App): synchronized dual-pane UI, row states, settings modal, resume banner
 │   ├── tree.rs        # FileNode tree model, 1-level lazy scanning, selection/compression toggles, CopyTask plan builder
 │   ├── engine.rs      # Background worker: sequential task runner, 7z (-bsp1/-bse2), pure-Rust ZIP64, robocopy/rsync, cancellation
+│   ├── directory.rs   # Incremental directory traversal, staged copies, legacy resume verification
+│   ├── output.rs      # Unique staging files and safe publication of outputs and JSON snapshots
+│   ├── validation.rs  # Destination path and task collision checks
 │   ├── config.rs      # AppConfig persistence (atomic JSON), 7z auto-detection, wildcard exclude pattern matcher
 │   ├── session.rs     # SavedSession persistence (last_session.json) for restoring tree state, completed items, and resume
 │   └── power.rs       # Cross-platform RAII SleepInhibitor (Windows/macOS/Linux)
@@ -62,8 +70,12 @@ packcopy/
 ## Build, Test & Lint
 
 ```bash
-# Run all unit & end-to-end tests (includes headless egui layout, 7z, robocopy, ZIP fallback, exclude rules)
+# Run all unit & end-to-end tests (includes cancellation, process exit, resume, links, 7z, ZIP fallback and headless egui layout)
 cargo test
+
+# Optional small-file benchmark (PowerShell)
+$env:PACKCOPY_LARGE_TEST = "1"
+cargo test small_file_tree -- --nocapture
 
 # Strict lint check
 cargo clippy --all-targets -- -W clippy::all -D warnings

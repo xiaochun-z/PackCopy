@@ -1,22 +1,50 @@
-use crate::engine::CopyTask;
-use crate::tree::{normalize_rel_path, FileNode};
+use crate::config::{AppConfig, ConflictPolicy};
+use crate::engine::{CopyTask, TaskKind};
+use crate::tree::{normalize_rel_path, FileNode, SelectionState};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedSession {
     pub source_path: String,
     pub dest_path: String,
-    pub expanded_paths: Vec<String>,
-    pub unselected_paths: Vec<String>,
-    pub compressed_paths: Vec<String>,
+    #[serde(flatten)]
+    pub selection: SelectionState,
     pub completed_paths: Vec<String>,
     pub in_progress: bool,
-    pub saved_tasks: Vec<CopyTask>,
+    pub saved_tasks: Arc<Vec<CopyTask>>,
+    pub run_options: Option<RunOptions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunOptions {
+    #[serde(default)]
+    staged_directories: bool,
+    conflict_policy: ConflictPolicy,
+    exclude_enabled: bool,
+    exclude_patterns: String,
+}
+
+impl RunOptions {
+    pub fn capture(config: &AppConfig) -> Self {
+        Self {
+            staged_directories: true,
+            conflict_policy: config.conflict_policy,
+            exclude_enabled: config.exclude_enabled,
+            exclude_patterns: config.exclude_patterns.clone(),
+        }
+    }
+
+    pub fn apply(&self, config: &mut AppConfig) {
+        config.conflict_policy = self.conflict_policy;
+        config.exclude_enabled = self.exclude_enabled;
+        config.exclude_patterns.clone_from(&self.exclude_patterns);
+    }
 }
 
 pub fn session_file_path() -> Option<PathBuf> {
@@ -25,6 +53,50 @@ pub fn session_file_path() -> Option<PathBuf> {
 }
 
 impl SavedSession {
+    pub fn resume_policy(&self) -> ConflictPolicy {
+        self.run_options
+            .as_ref()
+            .map_or(ConflictPolicy::Skip, |o| o.conflict_policy)
+    }
+
+    // Retain repair_only in the saved plan if another cancellation occurs
+    // before the repair has finished.
+    pub fn mark_repairs(&mut self) {
+        let done: HashSet<_> = self.completed_paths.iter().collect();
+        let legacy = !self
+            .run_options
+            .as_ref()
+            .is_some_and(|o| o.staged_directories);
+        for task in Arc::make_mut(&mut self.saved_tasks) {
+            if legacy && task.kind == TaskKind::CopyDir && !done.contains(&task.source_rel) {
+                task.verify_legacy = true;
+            }
+            if task.kind == TaskKind::CopyDir && done.contains(&task.source_rel) {
+                task.repair_only = true;
+            }
+        }
+    }
+
+    pub fn verified_completed(&self) -> HashSet<String> {
+        // Older snapshots mixed prior runs and skipped items into completed_paths.
+        if self.run_options.is_none() {
+            return HashSet::new();
+        }
+        let done: HashSet<_> = self.completed_paths.iter().collect();
+        self.saved_tasks
+            .iter()
+            .filter(|t| {
+                done.contains(&t.source_rel)
+                    && match t.kind {
+                        TaskKind::CopyDir => false,
+                        TaskKind::CreateDir => t.dest.is_dir(),
+                        TaskKind::CopyFile | TaskKind::Compress => t.dest.is_file(),
+                    }
+            })
+            .map(|t| t.source_rel.clone())
+            .collect()
+    }
+
     pub fn load() -> Option<Self> {
         let path = session_file_path()?;
         let content = fs::read_to_string(path).ok()?;
@@ -40,11 +112,7 @@ impl SavedSession {
         }
         let json =
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化会话失败: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| format!("写入会话临时文件失败: {e}"))?;
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path).map_err(|e| format!("保存会话文件失败: {e}"))?;
-        Ok(())
+        crate::output::save_json(&path, &json)
     }
 
     pub fn capture_from_tree(
@@ -53,34 +121,29 @@ impl SavedSession {
         nodes: &[FileNode],
         completed_paths: &HashSet<String>,
         in_progress: bool,
-        saved_tasks: Vec<CopyTask>,
+        saved_tasks: impl Into<Arc<Vec<CopyTask>>>,
     ) -> Self {
         let mut completed: Vec<String> = completed_paths.iter().cloned().collect();
         completed.sort();
         let mut session = Self {
             source_path: source_path.to_string(),
             dest_path: dest_path.to_string(),
-            expanded_paths: Vec::new(),
-            unselected_paths: Vec::new(),
-            compressed_paths: Vec::new(),
+            selection: SelectionState::default(),
             completed_paths: completed,
             in_progress,
-            saved_tasks,
+            saved_tasks: saved_tasks.into(),
+            run_options: None,
         };
-        collect_tree_state(nodes, &mut session);
+        collect_tree_state(nodes, &mut session.selection);
         session
     }
 
-    /// Re-applies saved expand/select/compress choices onto a freshly scanned shallow tree.
     pub fn apply_to_tree(&self, source_root: &Path, nodes: &mut [FileNode]) {
-        let expanded: HashSet<&str> = self.expanded_paths.iter().map(|s| s.as_str()).collect();
-        let unselected: HashSet<&str> = self.unselected_paths.iter().map(|s| s.as_str()).collect();
-        let compressed: HashSet<&str> = self.compressed_paths.iter().map(|s| s.as_str()).collect();
-        apply_recursive(source_root, nodes, &expanded, &unselected, &compressed);
+        self.selection.apply_to_tree(source_root, nodes);
     }
 }
 
-fn collect_tree_state(nodes: &[FileNode], session: &mut SavedSession) {
+fn collect_tree_state(nodes: &[FileNode], session: &mut SelectionState) {
     for node in nodes {
         let key = normalize_rel_path(&node.rel_path);
         if !node.selected {
@@ -91,32 +154,19 @@ fn collect_tree_state(nodes: &[FileNode], session: &mut SavedSession) {
         if node.is_dir && node.expanded {
             session.expanded_paths.push(key);
         }
+        if let Some(pending) = &node.deferred {
+            session
+                .expanded_paths
+                .extend_from_slice(&pending.expanded_paths);
+            session
+                .unselected_paths
+                .extend_from_slice(&pending.unselected_paths);
+            session
+                .compressed_paths
+                .extend_from_slice(&pending.compressed_paths);
+        }
         if node.children_loaded && !node.children.is_empty() {
             collect_tree_state(&node.children, session);
-        }
-    }
-}
-
-fn apply_recursive(
-    source_root: &Path,
-    nodes: &mut [FileNode],
-    expanded: &HashSet<&str>,
-    unselected: &HashSet<&str>,
-    compressed: &HashSet<&str>,
-) {
-    for node in nodes {
-        let key = normalize_rel_path(&node.rel_path);
-        if unselected.contains(key.as_str()) {
-            node.selected = false;
-            node.compress = false;
-        } else if compressed.contains(key.as_str()) {
-            node.selected = true;
-            node.compress = true;
-        }
-        if node.is_dir && expanded.contains(key.as_str()) {
-            node.ensure_children_loaded(source_root);
-            node.expanded = true;
-            apply_recursive(source_root, &mut node.children, expanded, unselected, compressed);
         }
     }
 }
@@ -170,5 +220,115 @@ mod tests {
         assert!(!skip_me.selected);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collapsed_ancestors_preserve_deep_overrides() {
+        use crate::tree::build_copy_plan;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("A/B")).unwrap();
+        fs::write(root.join("A/B/no"), "skip").unwrap();
+        fs::write(root.join("A/B/yes"), "pack").unwrap();
+        let mut tree = scan_source_root(root).unwrap();
+        tree[0].ensure_children_loaded(root);
+        let b = &mut tree[0].children[0];
+        b.ensure_children_loaded(root);
+        b.children[0].set_selected_recursive(false);
+        b.children[1].set_compress_only(true);
+        let saved =
+            SavedSession::capture_from_tree("src", "dst", &tree, &HashSet::new(), false, vec![]);
+        let mut restored = scan_source_root(root).unwrap();
+        saved.apply_to_tree(root, &mut restored);
+        assert!(!restored[0].expanded && !restored[0].children[0].expanded);
+        let tasks = build_copy_plan(&restored, root, "zip");
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].dest.ends_with("A/B/yes.zip"));
+    }
+
+    #[test]
+    fn resume_requires_current_run_and_existing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a"), "data").unwrap();
+        let nodes = scan_source_root(root).unwrap();
+        let tasks = crate::tree::build_copy_plan(&nodes, root, "zip");
+        let mut saved = SavedSession::capture_from_tree(
+            "src",
+            "dst",
+            &nodes,
+            &HashSet::from(["a".into()]),
+            true,
+            tasks,
+        );
+        assert!(saved.verified_completed().is_empty());
+        let original = AppConfig {
+            conflict_policy: ConflictPolicy::Overwrite,
+            exclude_enabled: true,
+            exclude_patterns: "*.tmp".into(),
+            ..Default::default()
+        };
+        saved.run_options = Some(RunOptions::capture(&original));
+        let restored: SavedSession =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert!(restored.verified_completed().contains("a"));
+        let mut config = AppConfig::default();
+        restored.run_options.as_ref().unwrap().apply(&mut config);
+        assert_eq!(config.conflict_policy, ConflictPolicy::Overwrite);
+        assert_eq!(config.active_exclude_patterns(), vec!["*.tmp"]);
+        fs::remove_file(root.join("a")).unwrap();
+        assert!(restored.verified_completed().is_empty());
+    }
+
+    #[test]
+    fn failed_restore_preserves_choices_on_retry_and_resave() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let a = root.join("A");
+        fs::create_dir(&a).unwrap();
+        fs::write(a.join("skip"), "no").unwrap();
+        fs::write(a.join("pack"), "yes").unwrap();
+        let saved = SavedSession {
+            selection: SelectionState {
+                unselected_paths: vec!["A/skip".into()],
+                compressed_paths: vec!["A/pack".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut nodes = scan_source_root(root).unwrap();
+        fs::rename(&a, root.join("moved")).unwrap();
+        saved.apply_to_tree(root, &mut nodes);
+        assert!(nodes[0].scan_error().is_some());
+        let again =
+            SavedSession::capture_from_tree("src", "dst", &nodes, &HashSet::new(), false, vec![]);
+        assert_eq!(
+            again.selection.unselected_paths,
+            saved.selection.unselected_paths
+        );
+        assert_eq!(
+            again.selection.compressed_paths,
+            saved.selection.compressed_paths
+        );
+        fs::rename(root.join("moved"), &a).unwrap();
+        let mut rescanned = scan_source_root(root).unwrap();
+        again.apply_to_tree(root, &mut rescanned);
+        let after_rescan = crate::tree::build_copy_plan(&rescanned, root, "zip");
+        assert_eq!(after_rescan.len(), 1);
+        assert!(after_rescan[0].dest.ends_with("A/pack.zip"));
+        nodes[0].ensure_children_loaded(root);
+        let tasks = crate::tree::build_copy_plan(&nodes, root, "zip");
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].dest.ends_with("A/pack.zip"));
+    }
+
+    #[test]
+    fn legacy_selection_json_uses_same_keys() {
+        let old = r#"{"source_path":"data","unselected_paths":["A/tmp"],"compressed_paths":["B"]}"#;
+        let saved: SavedSession = serde_json::from_str(old).unwrap();
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["unselected_paths"][0], "A/tmp");
+        assert_eq!(json["compressed_paths"][0], "B");
+        assert!(json.get("selection").is_none());
     }
 }
