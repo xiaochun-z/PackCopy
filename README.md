@@ -1,4 +1,4 @@
-# PackCopy
+# PackCopy 0.2.0
 
 A lightweight, cross-platform **native desktop GUI** file copy tool written in Rust (`egui`/`eframe`, zero WebView) that lets you **selectively compress chosen folders/files into `.7z` (or built-in `.zip`) while copying other items as-is** in a single sequential pass.
 
@@ -6,11 +6,20 @@ A lightweight, cross-platform **native desktop GUI** file copy tool written in R
 
 ---
 
+## Before you start
+
+1. Choose a source folder and scan it. Select the items to copy and mark any files or folders you want to compress.
+2. Choose a destination. The preview shows which outputs PackCopy expects to create, merge, skip or overwrite. It flags type conflicts, blocked links, unreadable paths and excluded items. Use **Refresh** if the destination changes.
+3. Check the conflict policy, BLAKE3 setting and number of active exclusion rules in the toolbar. The selection counts are calculated before exclusions. Each unopened folder counts as one task.
+4. Choose **Start Copy / Pack**. If the button is disabled, follow the hint in the toolbar. PackCopy validates the plan before writing to the destination.
+
+When resuming, check the saved destination and settings in the resume banner. Expand **Execution Log** to inspect individual errors or skipped paths.
+
 ## Key Features
 
 - **Beyond Compare-Style Synchronized Dual Panes**:
   - Left pane (source) and right pane (destination preview) share a single synchronized vertical scroll area with 1:1 row alignment and full-row hover highlight.
-  - Lazy on-demand directory loading (instant even when opening an entire drive root like `D:\`).
+  - The initial scan reads the top level in the background. Expanding a folder loads its immediate children.
   - Both panes render the visible rows together and only probe preview paths as they come into view. Scrolling does not change the selection or limit the copy plan.
   - Folders marked for compression automatically collapse and lock expansion, mapping 1:1 to a single `.7z` / `.zip` archive on the right.
   - One-click **toggle** button & right-click context menu on any folder to compress all direct subfolders individually (e.g., `backup/2025-11-05.7z`, `backup/2025-11-10.7z`, ...).
@@ -55,8 +64,9 @@ packcopy/
 │   ├── main.rs        # Entry point, eframe window setup, embedded icon, cross-platform CJK + Phosphor font loading
 │   ├── app.rs         # PackCopyApp (eframe::App): synchronized dual-pane UI, row states, settings modal, resume banner
 │   ├── tree.rs        # FileNode tree model, 1-level lazy scanning, selection/compression toggles, CopyTask plan builder
-│   ├── engine.rs      # Background worker: sequential task runner, 7z (-bsp1/-bse2), pure-Rust ZIP64, robocopy/rsync, cancellation
-│   ├── directory.rs   # Incremental directory traversal, staged copies, legacy resume verification
+│   ├── engine.rs      # Sequential task execution, BLAKE3 verification, 7z, built-in ZIP/ZIP64 and cancellation
+│   ├── directory.rs   # Incremental directory traversal, staged Windows and Unix copies, legacy resume verification
+│   ├── i18n.rs        # English and Chinese interface strings and language selection
 │   ├── failure.rs     # Classify per-item errors and storage failures that stop the queue
 │   ├── output.rs      # Unique staging files and safe publication of outputs and JSON snapshots
 │   ├── validation.rs  # Destination path and task collision checks
@@ -74,7 +84,7 @@ packcopy/
 
 ### Runtime Data Flow
 1. **Scan**: User selects a source directory -> `tree::scan_source_root` reads only the top level on a background thread; expanding any folder calls `FileNode::ensure_children_loaded` (1 level at a time).
-2. **Plan**: Clicking Start calls `tree::build_copy_plan` to emit `Vec<CopyTask>` (`Compress`, `CopyDir`, `CopyFile`, `CreateDir`) and persists a `SavedSession`.
+2. **Plan** — `tree::build_copy_plan` creates tasks (`Compress`, `CopyDir`, `CopyFile`, `CreateDir`). PackCopy validates the plan in the background and saves the session before starting the worker.
 3. **Execute**: `engine::execute_tasks` runs on a worker thread with `SleepInhibitor`, streaming `EngineEvent` updates back to the `egui` UI via `std::sync::mpsc` + `ctx.request_repaint()`.
 4. **Config & Session Storage**: Stored via `directories::ProjectDirs::from("com", "packcopy", "packcopy")` (`config.json` and `last_session.json`).
 
@@ -105,11 +115,11 @@ sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb
 ```
 
 ### Releasing via GitHub Actions
-Push a semantic version tag (`0.1.0` or `v0.1.0`) to automatically build and publish binaries for Linux (`.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz`), macOS (`.app` `.tar.gz`), and Windows (`.zip`) with `SHA256SUMS.txt`:
+Check that the package version in `Cargo.toml` and `Cargo.lock` matches the release tag. The app displays the Cargo package version. The release workflow accepts tags such as `0.2.0` or `v0.2.0` and publishes Linux packages (`.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `.tar.gz`), macOS app bundles (`.tar.gz`), Windows binaries (`.zip`) and `SHA256SUMS.txt`.
 
 ```bash
-git tag 0.1.0
-git push origin main --tags
+git tag 0.2.0
+git push origin main refs/tags/0.2.0
 ```
 
 ## License
