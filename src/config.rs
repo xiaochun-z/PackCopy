@@ -125,6 +125,32 @@ pub fn config_file_path() -> Option<PathBuf> {
 }
 
 impl AppConfig {
+    // PackCopy owns the input and the single staged output. Never pass through
+    // switches that can delete originals or send output outside staging.
+    pub fn validate_7z_args(&self) -> Result<(), String> {
+        for arg in self.extra_args.split_whitespace() {
+            let switch = arg
+                .strip_prefix(['-', '/'])
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if switch.is_empty()
+                || switch == "-"
+                || switch == "p"
+                || switch.starts_with(['u', 'v', 'i', 't'])
+                || ["sdel", "si", "so", "an", "spf"]
+                    .iter()
+                    .any(|s| switch.starts_with(s))
+            {
+                // Do not echo arguments: they may include a password.
+                return Err(match self.effective_lang() {
+                    Lang::Zh => "请检查 7z 额外参数。禁止删除源文件、分卷、重定向或更改输入和输出。请使用 -md=32m 等压缩参数。",
+                    Lang::En => "Check extra 7z arguments. Source deletion, volumes, redirection and input/output overrides are blocked. Use compression options such as -md=32m.",
+                }.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn effective_lang(&self) -> Lang {
         self.language.resolve()
     }

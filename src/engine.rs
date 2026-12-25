@@ -504,6 +504,24 @@ where
     ))
 }
 
+fn read_7z_errors(mut stderr: impl Read) -> String {
+    // Drain the pipe even after the diagnostic budget is spent, or 7z may block.
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    let _ = stderr
+        .by_ref()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes);
+    let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    let truncated = bytes.len() > LIMIT;
+    bytes.truncate(LIMIT);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str("\n… (truncated)");
+    }
+    text
+}
+
 fn execute_compress<F>(
     task: &CopyTask,
     config: &AppConfig,
@@ -525,6 +543,7 @@ where
     if target_is_zip {
         return execute_compress_zip(task, config, cancel, tx, repaint, guard);
     }
+    config.validate_7z_args()?;
 
     if let Some(parent) = task.dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
@@ -572,8 +591,10 @@ where
         cmd.arg(arg);
     }
 
-    cmd.arg(tmp_archive.as_os_str())
+    cmd.arg("--")
+        .arg(tmp_archive.as_os_str())
         .arg(&task.source)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -626,13 +647,7 @@ where
         }
     });
 
-    let stderr_handle = thread::spawn(move || {
-        let mut err_text = String::new();
-        if let Some(mut err) = stderr {
-            let _ = err.read_to_string(&mut err_text);
-        }
-        err_text
-    });
+    let stderr_handle = thread::spawn(move || stderr.map(read_7z_errors).unwrap_or_default());
 
     let exit_status = loop {
         if cancel.load(Ordering::Relaxed) {
@@ -648,6 +663,9 @@ where
             Ok(None) => thread::sleep(Duration::from_millis(60)),
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(format!("等待 7z 进程出错: {e}"));
             }
         }
@@ -678,7 +696,13 @@ where
         });
     }
 
-    let compressed_size = fs::metadata(&tmp_archive).map(|m| m.len()).unwrap_or(0);
+    let archive = tmp_archive
+        .symlink_metadata()
+        .map_err(|e| format!("7z: {e}"))?;
+    if !archive.is_file() || crate::validation::is_link(&archive) || archive.len() == 0 {
+        return Err("7z 未生成有效文件 / Missing or empty 7z output".into());
+    }
+    let compressed_size = archive.len();
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
     }
@@ -704,6 +728,13 @@ where
     Ok(format!("已压缩: {} [{}]", task.rel_display, ratio_note))
 }
 
+// A deflated entry can grow. Reserve ZIP64 fields up front using the zlib-rs
+// worst-case 9 bits per literal plus room for block framing. Stored sizes are exact.
+fn needs_zip64(size: u64, deflate: bool) -> bool {
+    let limit = u32::MAX as u64;
+    size >= limit || (deflate && size + size.div_ceil(8) + 64 >= limit)
+}
+
 fn execute_compress_zip<F>(
     task: &CopyTask,
     config: &AppConfig,
@@ -721,9 +752,6 @@ where
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
 
-    let (out_file, tmp_archive) = crate::output::create(&dest_path)?;
-    let mut zip = ZipWriter::new(out_file);
-
     let level = config.compression_level.min(9);
     let options = if level == 0 {
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
@@ -734,16 +762,15 @@ where
     };
 
     let excludes = config.active_exclude_patterns();
-    let mut files_to_pack: Vec<(PathBuf, String, u64)> = Vec::new();
+    // Keep one native path per entry. Generate the archive name only when writing.
+    let mut files_to_pack = Vec::new();
+    let base = task
+        .source
+        .parent()
+        .ok_or("Missing archive source parent")?;
     if task.source.is_dir() {
-        let base_name = task
-            .source
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "archive".to_string());
         collect_zip_entries(
             &task.source,
-            &base_name,
             &excludes,
             cancel,
             &mut files_to_pack,
@@ -752,23 +779,24 @@ where
             },
         )?;
     } else {
-        let name = task
-            .source
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".to_string());
         let size = fs::metadata(&task.source)
             .map_err(|e| format!("{}: {e}", task.source.display()))?
             .len();
-        files_to_pack.push((task.source.clone(), name, size));
+        files_to_pack.push((task.source.clone(), Some(size)));
     }
 
     if cancel.load(Ordering::Relaxed) {
-        drop(zip);
         return Err("已取消".to_string());
     }
 
-    let total_bytes: u64 = files_to_pack.iter().map(|(_, _, sz)| *sz).sum();
+    let total_bytes = files_to_pack
+        .iter()
+        .filter_map(|(_, size)| *size)
+        .try_fold(0u64, u64::checked_add)
+        .ok_or("ZIP input size overflow")?;
+    let (out_file, tmp_archive) = crate::output::create(&dest_path)?;
+    // Preserve seekable local headers, including sizes for Stored and ZIP64 entries.
+    let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, out_file));
     let mut processed_bytes: u64 = 0;
     let mut buf = vec![0u8; 1024 * 1024];
     let mut last_emit = Instant::now();
@@ -779,35 +807,46 @@ where
     });
     repaint();
 
-    for (abs_path, rel_zip_name, file_size) in &files_to_pack {
+    for (abs_path, file_size) in files_to_pack {
         if cancel.load(Ordering::Relaxed) {
             drop(zip);
             return Err("已取消".to_string());
         }
 
-        let directory = rel_zip_name.ends_with('/');
-        check_source_type(abs_path, directory)?;
-        if directory {
-            zip.add_directory(rel_zip_name, options)
+        check_source_type(&abs_path, file_size.is_none())?;
+        let relative = abs_path.strip_prefix(base).map_err(|e| e.to_string())?;
+        let rel_zip_name = relative
+            .to_str()
+            .ok_or_else(|| format!("Invalid ZIP name: {}", abs_path.display()))?;
+        #[cfg(windows)]
+        let rel_zip_name = rel_zip_name.replace('\\', "/");
+        #[cfg(windows)]
+        let rel_zip_name = rel_zip_name.as_str();
+        #[cfg(unix)]
+        if rel_zip_name.contains('\\') {
+            return Err(format!("Ambiguous ZIP name: {rel_zip_name}"));
+        }
+        let Some(file_size) = file_size else {
+            zip.add_directory(format!("{rel_zip_name}/"), options)
                 .map_err(|e| format!("写入 ZIP 目录项失败: {e}"))?;
             continue;
-        }
+        };
 
         // ZipWriter handles archive offsets separately from individual ZIP64 files.
-        let entry_options = options.large_file(*file_size >= 0xFFFF_FFFF);
+        let entry_options = options.large_file(needs_zip64(file_size, level != 0));
         zip.start_file(rel_zip_name, entry_options)
             .map_err(|e| format!("创建 ZIP 文件项失败 ({rel_zip_name}): {e}"))?;
 
         let mut src =
-            File::open(abs_path).map_err(|e| format!("读取源文件失败 ({rel_zip_name}): {e}"))?;
-        let mut remaining = *file_size;
+            File::open(&abs_path).map_err(|e| format!("读取源文件失败 ({rel_zip_name}): {e}"))?;
+        let mut remaining = file_size;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 drop(src);
                 drop(zip);
                 return Err("已取消".to_string());
             }
-            let n = checked_read(&mut src, &mut buf, &mut remaining, abs_path)?;
+            let n = checked_read(&mut src, &mut buf, &mut remaining, &abs_path)?;
             if n == 0 {
                 break;
             }
@@ -846,7 +885,9 @@ where
         .map_err(|e| format!("刷新 ZIP 写入失败: {e}"))?;
     drop(out_file);
 
-    let compressed_size = fs::metadata(&tmp_archive).map(|m| m.len()).unwrap_or(0);
+    let compressed_size = fs::metadata(&tmp_archive)
+        .map_err(|e| format!("ZIP: {e}"))?
+        .len();
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
     }
@@ -877,27 +918,31 @@ where
 
 fn collect_zip_entries(
     dir: &Path,
-    prefix: &str,
     excludes: &[String],
     cancel: &Arc<AtomicBool>,
-    out: &mut Vec<(PathBuf, String, u64)>,
+    out: &mut Vec<(PathBuf, Option<u64>)>,
     skipped_link: &dyn Fn(PathBuf),
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
     }
-    let mut entries = fs::read_dir(dir)
-        .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
-    entries.sort_by_key(|e| e.file_name());
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        if excludes.is_empty()
+            || !matches_exclude_pattern(&entry.file_name().to_string_lossy(), excludes)
+        {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by_cached_key(|e| e.file_name());
     let before = out.len();
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".into());
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if matches_exclude_pattern(&name, excludes) {
-            continue;
         }
         let path = entry.path();
         let meta = entry
@@ -907,17 +952,16 @@ fn collect_zip_entries(
             skipped_link(path);
             continue;
         }
-        let rel = format!("{prefix}/{name}");
         if meta.is_dir() {
-            collect_zip_entries(&path, &rel, excludes, cancel, out, skipped_link)?;
+            collect_zip_entries(&path, excludes, cancel, out, skipped_link)?;
         } else if meta.is_file() {
-            out.push((path, rel, meta.len()));
+            out.push((path, Some(meta.len())));
         } else {
             return Err(format!("Unsupported file: {}", path.display()));
         }
     }
     if out.len() == before {
-        out.push((dir.to_path_buf(), format!("{prefix}/"), 0));
+        out.push((dir.to_path_buf(), None));
     }
     Ok(())
 }
@@ -1008,7 +1052,18 @@ mod tests {
         let tasks = build_copy_plan(&tree, &dst, "7z");
         assert_eq!(tasks.len(), 2);
 
-        let config = AppConfig::default();
+        let config = AppConfig {
+            exclude_enabled: true,
+            exclude_patterns: "*.tmp".into(),
+            ..Default::default()
+        };
+        let tool = config.seven_zip_path.clone();
+        fs::write(src.join("cold_dir/excluded.tmp"), "omit").unwrap();
+        if std::env::var_os("PACKCOPY_LARGE_TEST").is_some() {
+            for i in 0..2000 {
+                fs::write(src.join(format!("cold_dir/{i}.txt")), i.to_string()).unwrap();
+            }
+        }
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         execute_tasks(&tasks, (&src, &dst, &tasks), config, cancel, tx, || {});
@@ -1030,6 +1085,21 @@ mod tests {
         }
         assert!(finished_ok);
         assert!(dst.join("cold_dir.7z").is_file());
+        let check = Command::new(&tool)
+            .arg("t")
+            .arg(dst.join("cold_dir.7z"))
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{check:?}");
+        let listing = Command::new(tool)
+            .arg("l")
+            .arg(dst.join("cold_dir.7z"))
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        let names = String::from_utf8_lossy(&listing.stdout);
+        assert!(names.contains("a.txt") && !names.contains("excluded.tmp"));
+        assert!(src.join("cold_dir/a.txt").is_file());
         assert!(dst.join("hot_dir/b.txt").is_file());
         assert_eq!(
             fs::read_to_string(dst.join("hot_dir/b.txt")).unwrap(),
@@ -1037,6 +1107,157 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip64_reserves_space_for_deflate_expansion_only_when_needed() {
+        let edge = u32::MAX as u64;
+        assert!(!needs_zip64(edge - 1, false));
+        assert!(needs_zip64(edge, false));
+        assert!(needs_zip64(edge - 1, true));
+        assert!(!needs_zip64(3 * 1024 * 1024 * 1024, true));
+        assert!(needs_zip64(u64::MAX, true));
+    }
+
+    #[test]
+    fn seven_zip_extra_args_preserve_the_copy_contract() {
+        let mut config = AppConfig {
+            extra_args: "-md=32m -mmt=2 -ms=256m".into(),
+            ..Default::default()
+        };
+        assert!(config.validate_7z_args().is_ok());
+        for arg in [
+            "-sdel",
+            "/SDEL",
+            "-md=32m -sDeL",
+            "-v2g",
+            "-u!other",
+            "-so",
+            "-si",
+            "-p",
+            "@files",
+            "other.7z",
+            "--",
+        ] {
+            config.extra_args = arg.into();
+            assert!(config.validate_7z_args().is_err(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn seven_zip_diagnostics_are_bounded_and_fully_drained() {
+        let mut data = std::io::Cursor::new(vec![b'x'; 1024 * 1024]);
+        let text = read_7z_errors(&mut data);
+        assert!(text.len() < 66 * 1024 && text.ends_with("(truncated)"));
+        assert_eq!(data.position(), 1024 * 1024);
+    }
+
+    #[test]
+    #[ignore = "requires 4 GiB of temporary space and a local 7-Zip installation"]
+    fn zip64_large_file_cross_check() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("out");
+        fs::create_dir(&src).unwrap();
+        let size = (1u64 << 32) + 17;
+        File::create(src.join("large.bin"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let mut tree = scan_source_root(&src).unwrap();
+        tree[0].set_compress_only(true);
+        let tasks = build_copy_plan(&tree, &dst, "zip");
+        let (tx, rx) = mpsc::channel();
+        let config = AppConfig::default();
+        let tool = config.seven_zip_path.clone();
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        assert!(matches!(
+            rx.iter().last(),
+            Some(EngineEvent::AllFinished { succeeded: 1, .. })
+        ));
+        let path = &tasks[0].dest;
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert_eq!(zip.by_name("large.bin").unwrap().size(), size);
+        let check = Command::new(tool).arg("t").arg(path).output().unwrap();
+        assert!(check.status.success(), "{check:?}");
+    }
+
+    #[test]
+    fn zip_many_small_files_round_trip() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("out");
+        fs::create_dir_all(src.join("data/empty")).unwrap();
+        let count = if std::env::var_os("PACKCOPY_LARGE_TEST").is_some() {
+            2000
+        } else {
+            32
+        };
+        for i in 0..count {
+            fs::write(src.join(format!("data/{i:05}.txt")), format!("payload {i}")).unwrap();
+        }
+        let mut tree = scan_source_root(&src).unwrap();
+        tree[0].set_compress_only(true);
+        let tasks = build_copy_plan(&tree, &dst, "zip");
+        for compression_level in [0, 5] {
+            let config = AppConfig {
+                compression_level,
+                conflict_policy: ConflictPolicy::Overwrite,
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            execute_tasks(
+                &tasks,
+                (&src, &dst, &tasks),
+                config,
+                Arc::new(AtomicBool::new(false)),
+                tx,
+                || {},
+            );
+            println!(
+                "ZIP level {compression_level}, {count} files: {:?}",
+                start.elapsed()
+            );
+            if let Some(tool) = crate::config::detect_seven_zip() {
+                let check = Command::new(tool)
+                    .arg("t")
+                    .arg(dst.join("data.zip"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    check.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+            assert!(matches!(
+                rx.iter().last(),
+                Some(EngineEvent::AllFinished {
+                    succeeded: 1,
+                    failed: 0,
+                    ..
+                })
+            ));
+            let mut zip = zip::ZipArchive::new(File::open(dst.join("data.zip")).unwrap()).unwrap();
+            assert_eq!(zip.len(), count + 1);
+            assert!(zip.by_name("data/empty/").unwrap().is_dir());
+            for i in 0..count {
+                let mut content = String::new();
+                zip.by_name(&format!("data/{i:05}.txt"))
+                    .unwrap()
+                    .read_to_string(&mut content)
+                    .unwrap();
+                assert_eq!(content, format!("payload {i}"));
+            }
+        }
     }
 
     #[test]
@@ -1409,8 +1630,7 @@ mod tests {
         fs::remove_dir(src.join("A")).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         assert!(
-            collect_zip_entries(&src.join("A"), "A", &[], &cancel, &mut Vec::new(), &|_| {})
-                .is_err()
+            collect_zip_entries(&src.join("A"), &[], &cancel, &mut Vec::new(), &|_| {}).is_err()
         );
         let (tx, rx) = mpsc::channel();
         execute_tasks(

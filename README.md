@@ -28,6 +28,8 @@ A lightweight, cross-platform **native desktop GUI** file copy tool written in R
 - **7-Zip Primary + Pure-Rust ZIP Fallback**:
   - Uses local `7z` when available (configurable path with auto-detection, compression level `0`–`9` default `5`, solid archive `-ms=on`, multithreading `-mmt=on`, memory cap `-mmemuse=p50`, UTF-8 stderr error capture `-bse2 -sccUTF-8`).
   - Automatically falls back to pure-Rust ZIP (`deflate` + automatic ZIP64 for > 4 GB files) when `7z` is unavailable — zero external dependencies on Windows, Linux, and macOS.
+  - ZIP keeps one source path per pending entry, buffers writes and reserves ZIP64 space when Deflate could push a large entry past the 32-bit size limit. Names that cannot be represented unambiguously in UTF-8 ZIP paths (including literal backslashes on Unix) fail the task before publication.
+  - Extra 7z arguments are for compression settings such as `-md=32m`. PackCopy blocks source deletion (`-sdel`), volume splitting, extra input paths and output overrides. It keeps up to 64 KiB of diagnostics per invocation while draining the error stream.
 - **Global Exclude Rules (All Backends)**:
   - Wildcard & name-based exclusions (e.g., `node_modules`, `target`, `.venv`, `*.tmp`, `$RECYCLE.BIN`) with one-click presets, uniformly applied across `7z`, built-in `ZIP`, directory copies and single-file copies.
 - **Session Persistence & Visual Progress**:
@@ -75,6 +77,8 @@ packcopy/
 ---
 
 ## Build, Test & Lint
+
+For the optional ZIP64 interoperability test, allow 4 GiB of temporary disk space and install 7-Zip, then run `cargo test zip64_large_file_cross_check -- --ignored`.
 
 ```bash
 # Run all unit & end-to-end tests (includes cancellation, process exit, resume, links, 7z, ZIP fallback and headless egui layout)

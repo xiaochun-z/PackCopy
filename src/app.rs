@@ -482,16 +482,24 @@ impl PackCopyApp {
         if resume_completed.is_some() && needs_compress {
             self.seven_zip_ok = is_seven_zip_available(&config.seven_zip_path);
         }
-        if needs_compress && !self.seven_zip_ok {
-            if tasks.iter().any(|t| {
-                t.kind == TaskKind::Compress
-                    && t.dest
+        if needs_compress
+            && tasks.iter().any(|task| {
+                task.kind == TaskKind::Compress
+                    && task
+                        .dest
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
-            }) {
+            })
+        {
+            if !self.seven_zip_ok {
                 self.status_banner = Some((t.err_missing_7z.into(), true));
                 return;
             }
+            if let Err(err) = config.validate_7z_args() {
+                self.status_banner = Some((err, true));
+                return;
+            }
+        } else if needs_compress && !self.seven_zip_ok {
             self.logs.push(t.msg_zip_fallback_log.to_string());
         }
 
@@ -1607,6 +1615,9 @@ impl PackCopyApp {
                             .hint_text(t.settings_extra_args_hint),
                     );
                 });
+                if let Err(err) = self.settings_draft.validate_7z_args() {
+                    ui.colored_label(Color32::RED, err);
+                }
 
                 ui.add_space(8.0);
                 ui.separator();
