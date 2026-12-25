@@ -45,9 +45,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             setup_cjk_fonts(&cc.egui_ctx);
-            cc.egui_ctx.style_mut(|style| {
-                style.spacing.scroll = egui::style::ScrollStyle::solid();
-            });
+            app::setup_style(&cc.egui_ctx);
             Ok(Box::new(PackCopyApp::new()))
         }),
     )

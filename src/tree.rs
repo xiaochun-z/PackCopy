@@ -401,7 +401,13 @@ pub fn summarize_selection(nodes: &[FileNode]) -> SelectionSummary {
 
 fn summarize_recursive(nodes: &[FileNode], summary: &mut SelectionSummary) {
     for node in nodes {
+        if node.is_link {
+            continue;
+        }
         if !node.selected {
+            if node.children_loaded {
+                summarize_recursive(&node.children, summary);
+            }
             continue;
         }
         if node.compress {

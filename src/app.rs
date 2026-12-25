@@ -21,22 +21,77 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DestProbe {
+    Unset,
     Missing,
     ExistsDir,
     ExistsFile(u64),
+    Link,
+    Conflict,
+    Denied,
+    Unavailable,
 }
 
 fn probe_dest_path(path: &Path) -> DestProbe {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            if meta.is_dir() {
-                DestProbe::ExistsDir
-            } else {
-                DestProbe::ExistsFile(meta.len())
-            }
-        }
-        Err(_) => DestProbe::Missing,
+    use std::io::ErrorKind;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if crate::validation::is_link(&meta) => DestProbe::Link,
+        Ok(meta) if meta.is_dir() => DestProbe::ExistsDir,
+        Ok(meta) if meta.is_file() => DestProbe::ExistsFile(meta.len()),
+        Ok(_) => DestProbe::Conflict,
+        Err(e) => match e.kind() {
+            ErrorKind::NotFound => DestProbe::Missing,
+            ErrorKind::NotADirectory => DestProbe::Conflict,
+            ErrorKind::PermissionDenied => DestProbe::Denied,
+            _ => DestProbe::Unavailable,
+        },
     }
+}
+
+const WARNING: Color32 = Color32::from_rgb(255, 191, 98);
+const MUTED: Color32 = Color32::from_rgb(166, 178, 195);
+
+impl DestProbe {
+    fn preview(
+        self,
+        directory: bool,
+        policy: ConflictPolicy,
+        lang: Lang,
+    ) -> (&'static str, Color32) {
+        let t = tr(lang);
+        let error = Color32::from_rgb(255, 133, 133);
+        let normal = Color32::from_rgb(142, 201, 234);
+        match self {
+            Self::Unset => (t.choose_dest, MUTED),
+            Self::Missing => (t.new_output, normal),
+            Self::ExistsDir if directory => (t.merge_dir, normal),
+            Self::ExistsFile(_) if !directory => match policy {
+                ConflictPolicy::Overwrite => (t.will_overwrite, WARNING),
+                ConflictPolicy::Skip => (t.skip_existing, MUTED),
+            },
+            Self::Link => (t.link_blocked, error),
+            Self::Denied => (t.access_denied, error),
+            Self::Unavailable => (t.unavailable, error),
+            Self::ExistsDir | Self::ExistsFile(_) | Self::Conflict => (t.type_conflict, error),
+        }
+    }
+}
+
+pub(crate) fn setup_style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(26, 29, 35);
+    v.window_fill = Color32::from_rgb(31, 35, 42);
+    v.extreme_bg_color = Color32::from_rgb(15, 18, 23);
+    v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(215, 222, 232);
+    v.widgets.noninteractive.bg_stroke.color = Color32::from_rgb(58, 65, 76);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(53, 61, 73);
+    v.widgets.inactive.fg_stroke.color = Color32::from_rgb(229, 235, 243);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(68, 84, 105);
+    ctx.set_visuals(v);
+    ctx.style_mut(|style| {
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
+        style.spacing.interact_size.y = 22.0;
+        style.spacing.item_spacing.x = 6.0;
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +138,22 @@ impl TaskQueue {
     }
 }
 
+struct PreviewOptions {
+    policy: ConflictPolicy,
+    verify: bool,
+    excludes: Vec<String>,
+}
+
+impl From<&AppConfig> for PreviewOptions {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            policy: config.conflict_policy,
+            verify: config.verify_copies,
+            excludes: config.active_exclude_patterns(),
+        }
+    }
+}
+
 struct PendingRun {
     tasks: TaskQueue,
     config: AppConfig,
@@ -125,6 +196,7 @@ pub struct PackCopyApp {
     run_started_at: Option<Instant>,
     last_elapsed_secs: u64,
     logs: Vec<String>,
+    log_open: bool,
     status_banner: Option<(String, bool)>,
 
     pending_restore_session: Option<Arc<SavedSession>>,
@@ -207,6 +279,7 @@ impl PackCopyApp {
             run_started_at: None,
             last_elapsed_secs: 0,
             logs: Vec::new(),
+            log_open: false,
             status_banner: None,
             pending_restore_session: saved_session.map(Arc::new),
             resumable_session,
@@ -958,21 +1031,47 @@ impl PackCopyApp {
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
+    fn start_hint(&self, has_selection: bool) -> Option<&'static str> {
+        let t = tr(self.lang());
+        if self.scanning_source {
+            Some(t.scanning_label)
+        } else if self.source_path.trim().is_empty() {
+            Some(t.err_select_source)
+        } else if self.source_path.trim() != self.scanned_source_path {
+            Some(t.err_rescan)
+        } else if self.source_tree.is_empty() {
+            Some(t.err_empty_source)
+        } else if self.dest_path.trim().is_empty() {
+            Some(t.err_select_dest)
+        } else if !has_selection {
+            Some(t.err_nothing_selected)
+        } else {
+            None
+        }
+    }
+
+    fn preview_options(&self) -> PreviewOptions {
+        if let Some(run) = &self.pending_run {
+            return PreviewOptions::from(&run.config);
+        }
+        if self.is_running {
+            if let Some(options) = &self.run_options {
+                let mut config = self.config.clone();
+                options.apply(&mut config);
+                return PreviewOptions::from(&config);
+            }
+        }
+        PreviewOptions::from(&self.config)
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context, preview: &PreviewOptions) {
         let lang = self.lang();
         let t = tr(lang);
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("PackCopy");
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .weak()
-                        .small(),
-                );
-                ui.separator();
-
+            ui.horizontal_wrapped(|ui| {
                 let summary = summarize_selection(&self.source_tree);
+                let hint = self.start_hint(summary.copy_items != 0 || summary.compress_items != 0);
 
                 if !self.is_running {
                     let start_btn = egui::Button::new(
@@ -982,11 +1081,8 @@ impl PackCopyApp {
                     )
                     .fill(Color32::from_rgb(38, 128, 72));
                     if ui
-                        .add_enabled(
-                            !self.scanning_source
-                                && self.source_path.trim() == self.scanned_source_path,
-                            start_btn,
-                        )
+                        .add_enabled(hint.is_none(), start_btn)
+                        .on_disabled_hover_text(hint.unwrap_or_default())
                         .clicked()
                     {
                         self.start_execution(ctx);
@@ -1018,62 +1114,66 @@ impl PackCopyApp {
                 }
 
                 ui.separator();
-                let comp_label = if self.seven_zip_ok { "7z" } else { "ZIP" };
-                let summary_text = match lang {
-                    Lang::Zh => format!(
-                        "{}: {} {} | 待 {} 压缩: {} {}",
-                        t.top_summary_copy,
-                        summary.copy_items,
-                        t.items_unit,
-                        comp_label,
-                        summary.compress_items,
-                        t.items_unit
-                    ),
-                    Lang::En => format!(
-                        "{}: {} | {} {}: {}",
-                        t.top_summary_copy,
-                        summary.copy_items,
-                        comp_label,
-                        t.top_summary_compress,
-                        summary.compress_items
-                    ),
+                let config = &self.config;
+                let overwrite = preview.policy == ConflictPolicy::Overwrite;
+                let policy = if overwrite {
+                    match lang {
+                        Lang::En => "Overwrite existing",
+                        Lang::Zh => "同名覆盖",
+                    }
+                } else {
+                    match lang {
+                        Lang::En => "Skip existing",
+                        Lang::Zh => "同名跳过",
+                    }
                 };
-                ui.label(summary_text);
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.seven_zip_ok {
-                        let solid = if self.config.solid_archive {
-                            t.solid_on
-                        } else {
-                            t.solid_off
-                        };
-                        let level_text = match lang {
-                            Lang::Zh => {
-                                format!("7z 压缩率: mx={} {}", self.config.compression_level, solid)
-                            }
-                            Lang::En => {
-                                format!("7z: mx={} {}", self.config.compression_level, solid)
-                            }
-                        };
-                        ui.label(RichText::new(level_text).weak());
+                ui.colored_label(
+                    if overwrite { WARNING } else { MUTED },
+                    RichText::new(policy).strong(),
+                )
+                .on_hover_text(t.settings_conflict_header);
+                let verify = match (lang, preview.verify) {
+                    (Lang::Zh, true) => "BLAKE3 开",
+                    (Lang::Zh, false) => "BLAKE3 关",
+                    (Lang::En, true) => "BLAKE3 on",
+                    (Lang::En, false) => "BLAKE3 off",
+                };
+                ui.label(verify).on_hover_text(t.verify_hint);
+                let excludes = &preview.excludes;
+                ui.label(format!("{} {}", t.exclude_badge, excludes.len()))
+                    .on_hover_text(format!(
+                        "{}\n{}",
+                        t.exclude_tooltip_header,
+                        excludes.join("\n")
+                    ));
+                ui.separator();
+                ui.label(format!(
+                    "{} {}  ·  {} {}",
+                    t.top_summary_copy,
+                    summary.copy_items,
+                    t.top_summary_compress,
+                    summary.compress_items
+                ))
+                .on_hover_text(t.selected_hint);
+                if self.seven_zip_ok {
+                    let solid = if config.solid_archive {
+                        t.solid_on
                     } else {
-                        let level_text =
-                            format!("{} {}", t.zip_fallback_badge, self.config.compression_level);
-                        ui.label(RichText::new(level_text).color(Color32::from_rgb(225, 175, 70)));
-                    }
-
-                    let excludes = self.config.active_exclude_patterns();
-                    if !excludes.is_empty() {
-                        ui.separator();
-                        let tip = format!("{}\n{}", t.exclude_tooltip_header, excludes.join("\n"));
-                        let badge = match lang {
-                            Lang::Zh => format!("{}: {} 条", t.exclude_badge, excludes.len()),
-                            Lang::En => format!("{}: {}", t.exclude_badge, excludes.len()),
-                        };
-                        ui.label(RichText::new(badge).color(Color32::from_rgb(225, 175, 70)))
-                            .on_hover_text(tip);
-                    }
-                });
+                        t.solid_off
+                    };
+                    ui.colored_label(
+                        MUTED,
+                        format!("7z mx={} {}", config.compression_level, solid),
+                    );
+                } else {
+                    ui.colored_label(
+                        WARNING,
+                        format!("{} {}", t.zip_fallback_badge, config.compression_level),
+                    );
+                }
+                if let Some(reason) = hint.filter(|_| !self.is_running) {
+                    ui.colored_label(MUTED, reason);
+                }
             });
 
             if let Some(session) = &self.resumable_session {
@@ -1168,41 +1268,51 @@ impl PackCopyApp {
 
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let t = tr(self.lang());
-        egui::TopBottomPanel::bottom("bottom_panel")
-            .resizable(true)
-            .min_height(130.0)
-            .default_height(165.0)
-            .show(ctx, |ui| {
-                ui.add_space(4.0);
+        let expanded = self.log_open;
+        let running = self.is_running;
+        let height = if running { 90.0 } else { 32.0 };
+        let panel =
+            egui::TopBottomPanel::bottom(egui::Id::new(("bottom_panel", running, expanded)));
+        let panel = if expanded {
+            panel
+                .resizable(true)
+                .default_height(height + 120.0)
+                .min_height(height + 44.0)
+        } else {
+            panel.exact_height(height)
+        };
+        panel.show(ctx, |ui| {
+            let bar = |frac: f32| {
+                let progress = egui::ProgressBar::new(frac);
+                if frac <= 0.0 {
+                    progress.fill(Color32::TRANSPARENT)
+                } else {
+                    progress
+                }
+            };
+            let total_frac = self.total_fraction();
 
-                let total_frac = self.total_fraction();
+            let elapsed_secs = self
+                .run_started_at
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(self.last_elapsed_secs);
+            let elapsed_suffix = if self.total_tasks > 0 && (self.is_running || elapsed_secs > 0) {
+                format!(" — {} {}", t.elapsed_label, format_duration(elapsed_secs))
+            } else {
+                String::new()
+            };
 
-                let elapsed_secs = self
-                    .run_started_at
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(self.last_elapsed_secs);
-                let elapsed_suffix =
-                    if self.total_tasks > 0 && (self.is_running || elapsed_secs > 0) {
-                        format!(" — {} {}", t.elapsed_label, format_duration(elapsed_secs))
-                    } else {
-                        String::new()
-                    };
-
+            if running {
                 ui.horizontal(|ui| {
                     ui.label(t.total_progress_label);
-                    ui.add(
-                        egui::ProgressBar::new(total_frac)
-                            .show_percentage()
-                            .text(format!(
-                                "{} {} / {} {} ({:.0}%){}",
-                                t.total_progress_label,
-                                self.completed_tasks,
-                                self.total_tasks,
-                                t.items_unit,
-                                total_frac * 100.0,
-                                elapsed_suffix
-                            )),
-                    );
+                    ui.add(bar(total_frac).text(format!(
+                        "{} / {} {} ({:.0}%){}",
+                        self.completed_tasks,
+                        self.total_tasks,
+                        t.items_unit,
+                        total_frac * 100.0,
+                        elapsed_suffix
+                    )));
                 });
 
                 ui.add_space(3.0);
@@ -1218,36 +1328,56 @@ impl PackCopyApp {
                 ui.horizontal(|ui| {
                     ui.label(t.current_item_label);
                     ui.add(
-                        egui::ProgressBar::new(self.current_item_fraction)
+                        bar(self.current_item_fraction)
                             .text(item_text)
-                            .animate(self.is_running),
+                            .animate(self.current_item_fraction > 0.0),
                     );
                 });
 
                 ui.add_space(4.0);
                 ui.separator();
+            }
+            ui.horizontal(|ui| {
+                let arrow = if expanded {
+                    icon::CARET_DOWN
+                } else {
+                    icon::CARET_RIGHT
+                };
+                if ui
+                    .button(format!("{} {} ({})", arrow, t.log_header, self.logs.len()))
+                    .clicked()
+                {
+                    self.log_open = !expanded;
+                }
+                if expanded
+                    && ui
+                        .add_enabled(!self.logs.is_empty(), egui::Button::new(t.clear_log_btn))
+                        .clicked()
+                {
+                    self.logs.clear();
+                }
+                if !running {
+                    ui.colored_label(MUTED, format!("{}{}", t.idle_label, elapsed_suffix));
+                }
+            });
+            if !expanded {
+                return;
+            }
 
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(t.log_header).strong());
-                    if ui.small_button(t.clear_log_btn).clicked() {
-                        self.logs.clear();
+            egui::ScrollArea::vertical()
+                .id_salt("log_scroll")
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for line in &self.logs {
+                        ui.label(RichText::new(line).monospace().size(12.0));
                     }
                 });
-
-                egui::ScrollArea::vertical()
-                    .id_salt("log_scroll")
-                    .auto_shrink([false, true])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        for line in &self.logs {
-                            ui.label(RichText::new(line).monospace().size(12.0));
-                        }
-                    });
-            });
+        });
     }
 
-    fn render_dual_panes(&mut self, ctx: &egui::Context) {
+    fn render_dual_panes(&mut self, ctx: &egui::Context, preview: &PreviewOptions) {
         egui::CentralPanel::default().show(ctx, |ui| {
             let total_w = ui.available_width();
             let divider_w = 12.0_f32;
@@ -1290,9 +1420,11 @@ impl PackCopyApp {
                     egui::vec2(row_left_w, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(RichText::new(t.col_copy).strong());
+                        ui.label(RichText::new(t.col_copy).strong())
+                            .on_hover_text(t.plain_copy_label);
                         ui.add_space(4.0);
-                        ui.label(RichText::new(t.col_pack).strong());
+                        ui.label(RichText::new(t.col_pack).strong())
+                            .on_hover_text(t.top_summary_compress);
                         ui.add_space(8.0);
                         ui.label(RichText::new(t.col_source).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1357,6 +1489,8 @@ impl PackCopyApp {
                         let source_root = PathBuf::from(self.source_path.trim());
                         let dest_root = PathBuf::from(self.dest_path.trim());
                         let row_ctx = RowRenderCtx {
+                            policy: preview.policy,
+                            excludes: &preview.excludes,
                             visible,
                             row_height,
                             lang,
@@ -1529,7 +1663,7 @@ impl PackCopyApp {
         });
 
         ui.add_space(2.0);
-        ui.label(RichText::new(t.dest_sync_hint).weak().small());
+        ui.add(egui::Label::new(RichText::new(t.dest_sync_hint).color(MUTED).small()).truncate());
     }
 
     fn render_settings_window(&mut self, ctx: &egui::Context) {
@@ -1806,9 +1940,10 @@ impl eframe::App for PackCopyApp {
             // A panicking thread can drop its sender before requesting a repaint.
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        self.render_top_bar(ctx);
+        let preview = self.preview_options();
+        self.render_top_bar(ctx, &preview);
         self.render_bottom_panel(ctx);
-        self.render_dual_panes(ctx);
+        self.render_dual_panes(ctx, &preview);
         self.render_settings_window(ctx);
     }
 
@@ -1845,16 +1980,14 @@ fn paint_table_row_bg(
 
     let hovered = ui.rect_contains_pointer(row_rect);
     let color = match (state, hovered) {
-        (RowRunState::InProgress, true) => Color32::from_rgba_unmultiplied(245, 185, 55, 62),
-        (RowRunState::InProgress, false) => Color32::from_rgba_unmultiplied(235, 170, 45, 36),
-        (RowRunState::Completed, true) => Color32::from_rgba_unmultiplied(64, 196, 112, 52),
-        (RowRunState::Completed, false) => Color32::from_rgba_unmultiplied(46, 175, 92, 26),
-        (RowRunState::Failed, true) => Color32::from_rgba_unmultiplied(230, 80, 80, 56),
-        (RowRunState::Failed, false) => Color32::from_rgba_unmultiplied(215, 65, 65, 30),
-        (RowRunState::Pending, true) => Color32::from_rgba_unmultiplied(77, 163, 245, 42),
-        (RowRunState::Pending, false) if row_idx % 2 == 1 => {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 7)
-        }
+        (RowRunState::InProgress, true) => Color32::from_rgb(77, 62, 35),
+        (RowRunState::InProgress, false) => Color32::from_rgb(56, 47, 31),
+        (RowRunState::Completed, true) => Color32::from_rgb(34, 66, 56),
+        (RowRunState::Completed, false) => Color32::from_rgb(26, 46, 41),
+        (RowRunState::Failed, true) => Color32::from_rgb(81, 44, 51),
+        (RowRunState::Failed, false) => Color32::from_rgb(59, 34, 41),
+        (RowRunState::Pending, true) => Color32::from_rgb(45, 58, 75),
+        (RowRunState::Pending, false) if row_idx % 2 == 1 => Color32::from_rgb(33, 37, 44),
         (RowRunState::Pending, false) => Color32::TRANSPARENT,
     };
 
@@ -1982,6 +2115,8 @@ fn paint_v_divider(ui: &mut egui::Ui, width: f32, height: f32) {
 }
 
 struct RowRenderCtx<'a> {
+    policy: ConflictPolicy,
+    excludes: &'a [String],
     visible: std::ops::Range<usize>,
     row_height: f32,
     lang: Lang,
@@ -2082,6 +2217,13 @@ fn render_synced_row(
 
     let t = tr(ctx.lang);
     let node_key = normalize_rel_path(&node.rel_path);
+    let excluded = !ctx.excludes.is_empty()
+        && node_key
+            .split('/')
+            .any(|part| crate::config::matches_exclude_pattern(part, ctx.excludes));
+    let indent = (depth as f32 * 16.0)
+        .min((ctx.left_w - 400.0).max(0.0))
+        .min((ctx.right_w - 240.0).max(0.0));
     let is_direct_active = ctx.current_rel == Some(node_key.as_str());
     let row_state = compute_row_state(
         node,
@@ -2130,7 +2272,7 @@ fn render_synced_row(
                         node.set_compress_only(comp);
                     }
 
-                    ui.add_space(depth as f32 * 16.0);
+                    ui.add_space(indent);
 
                     // Only non-compressed directories can expand
                     if node.is_dir && !node.compress {
@@ -2209,8 +2351,20 @@ fn render_synced_row(
                     } else {
                         RichText::new(&node.name).color(normal_text)
                     };
-                    let name_label =
-                        ui.add(egui::Label::new(name_rich).sense(egui::Sense::click()));
+                    let name_width = (ui.available_width() - 244.0).max(24.0);
+                    let name_label = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(name_width, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(name_rich)
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                )
+                            },
+                        )
+                        .inner;
                     if name_label.double_clicked() && node.is_dir && !node.compress {
                         if !node.expanded {
                             node.ensure_children_loaded(ctx.source_root);
@@ -2254,7 +2408,8 @@ fn render_synced_row(
                             },
                         );
 
-                        let (mode_label, mode_color) = if !node.selected || node.is_link {
+                        let (mode_label, mode_color) = if !node.selected || node.is_link || excluded
+                        {
                             (t.skip_label.to_string(), muted_skip)
                         } else {
                             match row_state {
@@ -2349,10 +2504,17 @@ fn render_synced_row(
             egui::vec2(ctx.right_w, 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.add_space(depth as f32 * 16.0 + 4.0);
+                ui.add_space(indent + 4.0);
 
-                if !node.selected || node.is_link {
-                    ui.label(RichText::new(t.not_copied_label).color(muted_skip));
+                if !node.selected || node.is_link || excluded {
+                    let reason = if node.is_link {
+                        t.link_blocked
+                    } else if excluded {
+                        t.excluded
+                    } else {
+                        t.not_copied_label
+                    };
+                    ui.label(RichText::new(reason).color(muted_skip));
                 } else {
                     let target_name = if node.compress {
                         format!("{}.{}", node.name, ctx.archive_ext)
@@ -2372,7 +2534,7 @@ fn render_synced_row(
                             .entry(target_path.clone())
                             .or_insert_with(|| probe_dest_path(&target_path))
                     } else {
-                        DestProbe::Missing
+                        DestProbe::Unset
                     };
 
                     let (r_glyph, r_color) = if node.compress {
@@ -2406,7 +2568,12 @@ fn render_synced_row(
                     } else {
                         RichText::new(&target_name).color(Color32::from_rgb(216, 222, 232))
                     };
-                    ui.label(name_rich);
+                    let name_width = (ui.available_width() - 158.0).max(24.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(name_width, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| ui.add(egui::Label::new(name_rich).truncate()),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
@@ -2434,7 +2601,7 @@ fn render_synced_row(
                                 };
                                 ui.label(RichText::new(label).color(active_amber).strong());
                             }
-                            RowRunState::Completed => {
+                            RowRunState::Completed if ctx.locked => {
                                 let done_text = match probe {
                                     DestProbe::ExistsFile(sz) => {
                                         format!(
@@ -2454,42 +2621,17 @@ fn render_synced_row(
                                         .color(fail_red),
                                 );
                             }
-                            RowRunState::Pending => match probe {
-                                DestProbe::ExistsFile(sz) => {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} ({})",
-                                            t.exists_label,
-                                            format_bytes(sz)
-                                        ))
-                                        .color(Color32::from_rgb(225, 175, 70)),
-                                    );
+                            RowRunState::Pending | RowRunState::Completed => {
+                                let (label, color) = probe.preview(
+                                    node.is_dir && !node.compress,
+                                    ctx.policy,
+                                    ctx.lang,
+                                );
+                                let response = ui.colored_label(color, label);
+                                if let DestProbe::ExistsFile(size) = probe {
+                                    response.on_hover_text(format_bytes(size));
                                 }
-                                DestProbe::ExistsDir => {
-                                    ui.label(
-                                        RichText::new(t.exists_label)
-                                            .color(Color32::from_rgb(225, 175, 70)),
-                                    );
-                                }
-                                DestProbe::Missing => {
-                                    if node.compress {
-                                        ui.label(
-                                            RichText::new(t.pending_compress_label)
-                                                .color(Color32::from_rgb(95, 165, 235)),
-                                        );
-                                    } else if node.is_dir {
-                                        ui.label(
-                                            RichText::new(t.pending_sync_label)
-                                                .color(Color32::from_rgb(140, 185, 175)),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(t.pending_copy_label)
-                                                .color(Color32::from_rgb(110, 190, 130)),
-                                        );
-                                    }
-                                }
-                            },
+                            }
                         }
                     });
                 }
@@ -2626,6 +2768,148 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_preview_uses_saved_options_only_during_execution() {
+        let mut app = PackCopyApp::new();
+        app.config.verify_copies = false;
+        app.config.conflict_policy = ConflictPolicy::Skip;
+        app.config.exclude_enabled = false;
+        let mut saved = app.config.clone();
+        saved.verify_copies = true;
+        saved.conflict_policy = ConflictPolicy::Overwrite;
+        saved.exclude_enabled = true;
+        saved.exclude_patterns = "*.tmp".into();
+        app.run_options = Some(RunOptions::capture(&saved));
+        app.is_running = true;
+        let preview = app.preview_options();
+        assert!(preview.verify);
+        assert_eq!(preview.policy, ConflictPolicy::Overwrite);
+        assert_eq!(preview.excludes, ["*.tmp"]);
+        app.is_running = false;
+        let preview = app.preview_options();
+        assert!(!preview.verify);
+        assert_eq!(preview.policy, ConflictPolicy::Skip);
+        assert!(preview.excludes.is_empty());
+    }
+
+    #[test]
+    fn preview_distinguishes_target_types_and_errors() {
+        use ConflictPolicy::{Overwrite, Skip};
+        let t = tr(Lang::En);
+        for (probe, dir, policy, expected) in [
+            (DestProbe::Unset, false, Overwrite, t.choose_dest),
+            (DestProbe::Missing, true, Skip, t.new_output),
+            (DestProbe::ExistsDir, true, Overwrite, t.merge_dir),
+            (DestProbe::ExistsDir, false, Skip, t.type_conflict),
+            (DestProbe::ExistsFile(0), true, Overwrite, t.type_conflict),
+            (DestProbe::ExistsFile(0), false, Skip, t.skip_existing),
+            (DestProbe::ExistsFile(1), false, Overwrite, t.will_overwrite),
+            (DestProbe::Link, false, Overwrite, t.link_blocked),
+            (DestProbe::Denied, false, Skip, t.access_denied),
+            (DestProbe::Unavailable, true, Overwrite, t.unavailable),
+        ] {
+            assert_eq!(probe.preview(dir, policy, Lang::En).0, expected);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        assert_eq!(probe_dest_path(&path), DestProbe::Missing);
+        fs::write(&path, b"x").unwrap();
+        assert_eq!(probe_dest_path(&path), DestProbe::ExistsFile(1));
+        assert_eq!(probe_dest_path(root.path()), DestProbe::ExistsDir);
+    }
+
+    #[test]
+    fn start_tracks_scan_destination_and_nested_selection() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        fs::write(root.path().join("dir/file"), "x").unwrap();
+        let mut app = PackCopyApp::new();
+        let t = tr(app.lang());
+        app.source_path = root.path().display().to_string();
+        app.dest_path.clear();
+        app.source_tree = scan_source_root(root.path()).unwrap();
+        assert_eq!(app.start_hint(true), Some(t.err_rescan));
+        app.scanned_source_path.clone_from(&app.source_path);
+        assert_eq!(app.start_hint(true), Some(t.err_select_dest));
+        app.dest_path = root.path().join("out").display().to_string();
+        app.source_tree[0].ensure_children_loaded(root.path());
+        app.source_tree[0].selected = false;
+        app.source_tree[0].children[0].selected = true;
+        assert_eq!(summarize_selection(&app.source_tree).copy_items, 1);
+        assert_eq!(app.start_hint(true), None);
+        assert_eq!(app.start_hint(false), Some(t.err_nothing_selected));
+        app.scanning_source = true;
+        assert_eq!(app.start_hint(true), Some(t.scanning_label));
+    }
+
+    #[test]
+    fn compact_preview_keeps_actions_visible_in_both_languages() {
+        let root = tempfile::tempdir().unwrap();
+        let name = format!("{}.txt", "long".repeat(24));
+        fs::write(root.path().join(&name), "x").unwrap();
+        fs::write(root.path().join("skip.tmp"), "x").unwrap();
+        let mut app = PackCopyApp::new();
+        app.source_path = root.path().display().to_string();
+        app.scanned_source_path.clone_from(&app.source_path);
+        app.dest_path = root.path().join("out").display().to_string();
+        app.source_tree = scan_source_root(root.path()).unwrap();
+        app.resumable_session = None;
+        app.config.exclude_enabled = true;
+        app.config.exclude_patterns = "*.tmp".into();
+        for language in [LanguageSetting::En, LanguageSetting::Zh] {
+            app.config.language = language;
+            let t = tr(app.lang());
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            for (running, open) in [(false, false), (true, false), (false, true)] {
+                app.is_running = running;
+                app.log_open = open;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(840., 520.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.render_top_bar(ctx, &app.preview_options());
+                        app.render_bottom_panel(ctx);
+                        if !running && !open {
+                            assert!(ctx.available_rect().bottom() > 475.);
+                        }
+                        app.render_dual_panes(ctx, &app.preview_options());
+                    },
+                );
+                let labels: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(text) => {
+                            Some((text.galley.text(), text.pos.x + text.galley.rect.right()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for expected in [t.new_output, t.excluded, t.col_dest_status] {
+                    assert!(
+                        labels
+                            .iter()
+                            .any(|(label, right)| *label == expected && *right <= 840.),
+                        "{expected} {labels:?}"
+                    );
+                }
+                assert_eq!(
+                    labels
+                        .iter()
+                        .any(|(label, _)| *label == t.total_progress_label),
+                    running
+                );
+                assert_eq!(app.dest_probe_cache.len(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn large_preview_only_probes_visible_destinations() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("seed"), "x").unwrap();
@@ -2657,7 +2941,7 @@ mod tests {
                 if frame == 2 {
                     ctx.input_mut(|input| input.smooth_scroll_delta.y = -200_000.);
                 }
-                app.render_dual_panes(ctx);
+                app.render_dual_panes(ctx, &app.preview_options());
             });
             println!(
                 "frame {frame}: {:?}, {} cached paths",
@@ -2732,7 +3016,7 @@ mod tests {
 
         let mut scroll_rect_height = 0.0_f32;
         let _ = ctx.run(raw_input, |ctx| {
-            app.render_top_bar(ctx);
+            app.render_top_bar(ctx, &app.preview_options());
             app.render_bottom_panel(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
                 let total_w = ui.available_width();
