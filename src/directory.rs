@@ -27,7 +27,8 @@ impl DirectoryCopy<'_> {
     pub fn run(&self) -> Result<String, String> {
         let mut progress = Progress::default();
         self.walk(Path::new(""), &mut progress)?;
-        Ok(match self.config.effective_lang() {
+        let lang = self.config.effective_lang();
+        let mut summary = match lang {
             crate::i18n::Lang::Zh => format!(
                 "{}：拷贝 {}，已存在 {}",
                 self.task.rel_display, progress.copied, progress.existing
@@ -36,7 +37,14 @@ impl DirectoryCopy<'_> {
                 "{}: {} copied, {} existing",
                 self.task.rel_display, progress.copied, progress.existing
             ),
-        })
+        };
+        if self.config.verify_copies {
+            summary.push_str(&match lang {
+                crate::i18n::Lang::Zh => format!("，BLAKE3 校验通过 {}", progress.copied),
+                crate::i18n::Lang::En => format!(", {} verified with BLAKE3", progress.copied),
+            });
+        }
+        Ok(summary)
     }
 
     fn walk(&self, relative: &Path, progress: &mut Progress) -> Result<(), String> {
@@ -100,17 +108,24 @@ impl DirectoryCopy<'_> {
             // No link in the current directory may redirect staging or commit.
             self.guard.check_child(self.task, relative)?;
             let (file, tmp) = crate::output::create(&target)?;
-            let mut report = |copied: u64, total: u64| {
-                if copied > 0
-                    && progress
-                        .last
-                        .is_none_or(|last| last.elapsed() >= Duration::from_millis(80))
+            let verify = self.config.verify_copies;
+            let mut emit = |fraction: f32, checking: bool| {
+                if progress
+                    .last
+                    .is_none_or(|last| last.elapsed() >= Duration::from_millis(80))
                 {
                     progress.last = Some(Instant::now());
-                    let fraction = copied as f32 / total.max(1) as f32;
+                    let label = if checking { "BLAKE3 " } else { "" };
+                    let overall = if checking {
+                        (1.0 + 2.0 * fraction) / 3.0
+                    } else if verify {
+                        fraction / 3.0
+                    } else {
+                        fraction
+                    };
                     let _ = self.tx.send(EngineEvent::TaskProgress {
-                        item_fraction: fraction.clamp(0., 1.),
-                        detail: format!("{}  {:.0}%", rel.display(), fraction * 100.),
+                        item_fraction: overall.clamp(0., 1.),
+                        detail: format!("{}  {label}{:.0}%", rel.display(), fraction * 100.),
                         active_sub_rel: Some(format!(
                             "{}/{}",
                             self.task.source_rel,
@@ -119,15 +134,28 @@ impl DirectoryCopy<'_> {
                     });
                     (self.repaint)();
                 }
-                !self.cancel.load(Ordering::Relaxed)
             };
-            stage(&source, file, &tmp, &mut report)
-                .map_err(|e| format!("{}: {e}", source.display()))?;
+            stage(&source, file, &tmp, &mut |copied, total| {
+                if copied > 0 {
+                    emit(copied as f32 / total.max(1) as f32, false);
+                }
+                !self.cancel.load(Ordering::Relaxed)
+            })
+            .map_err(|e| format!("{}: {e}", source.display()))?;
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
             if meta.len() != tmp.metadata().map_err(|e| e.to_string())?.len() {
                 return Err(format!("Source size changed: {}", source.display()));
+            }
+            if verify {
+                crate::engine::verify_copy(&source, &tmp, meta.len(), self.cancel, |fraction| {
+                    emit(fraction, true);
+                })
+                .map_err(|e| format!("{}: {e}", source.display()))?;
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
             }
             self.guard.check_child(self.task, relative)?;
             crate::output::commit(tmp, &target, overwrite)?;

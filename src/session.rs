@@ -26,6 +26,8 @@ pub struct RunOptions {
     #[serde(default)]
     staged_directories: bool,
     conflict_policy: ConflictPolicy,
+    #[serde(default)]
+    pub verify_copies: bool,
     exclude_enabled: bool,
     exclude_patterns: String,
 }
@@ -35,6 +37,7 @@ impl RunOptions {
         Self {
             staged_directories: true,
             conflict_policy: config.conflict_policy,
+            verify_copies: config.verify_copies,
             exclude_enabled: config.exclude_enabled,
             exclude_patterns: config.exclude_patterns.clone(),
         }
@@ -42,6 +45,7 @@ impl RunOptions {
 
     pub fn apply(&self, config: &mut AppConfig) {
         config.conflict_policy = self.conflict_policy;
+        config.verify_copies = self.verify_copies;
         config.exclude_enabled = self.exclude_enabled;
         config.exclude_patterns.clone_from(&self.exclude_patterns);
     }
@@ -263,6 +267,7 @@ mod tests {
         );
         assert!(saved.verified_completed().is_empty());
         let original = AppConfig {
+            verify_copies: true,
             conflict_policy: ConflictPolicy::Overwrite,
             exclude_enabled: true,
             exclude_patterns: "*.tmp".into(),
@@ -275,6 +280,7 @@ mod tests {
         let mut config = AppConfig::default();
         restored.run_options.as_ref().unwrap().apply(&mut config);
         assert_eq!(config.conflict_policy, ConflictPolicy::Overwrite);
+        assert!(config.verify_copies);
         assert_eq!(config.active_exclude_patterns(), vec!["*.tmp"]);
         fs::remove_file(root.join("a")).unwrap();
         assert!(restored.verified_completed().is_empty());

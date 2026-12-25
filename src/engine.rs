@@ -209,11 +209,23 @@ pub fn execute_prepared<F>(
             continue;
         }
 
-        if task.kind != TaskKind::CreateDir
-            && task.kind != TaskKind::CopyDir
-            && task.dest.exists()
-            && config.conflict_policy == ConflictPolicy::Skip
-        {
+        let destination = guard.check_path(task).and_then(|_| {
+            if !matches!(task.kind, TaskKind::CopyFile | TaskKind::Compress) {
+                return Ok(false);
+            }
+            match task.dest.symlink_metadata() {
+                Ok(m) if m.is_file() && !crate::validation::is_link(&m) => {
+                    Ok(config.conflict_policy == ConflictPolicy::Skip)
+                }
+                Ok(_) => Err(match lang {
+                    Lang::Zh => format!("目标已存在且不是普通文件：{}", task.dest.display()),
+                    Lang::En => format!("Expected a regular file at {}", task.dest.display()),
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(format!("{}: {e}", task.dest.display())),
+            }
+        });
+        if matches!(destination, Ok(true)) {
             skipped += 1;
             let msg = match lang {
                 Lang::Zh => format!("跳过已存在: {}", task.rel_display),
@@ -228,7 +240,7 @@ pub fn execute_prepared<F>(
             continue;
         }
 
-        let result = guard.check_path(task).and_then(|_| match task.kind {
+        let result = destination.and_then(|_| match task.kind {
             TaskKind::CreateDir => execute_create_dir(task),
             TaskKind::CopyFile => execute_copy_file(task, &config, &cancel, &tx, &repaint, &guard),
             TaskKind::CopyDir => crate::directory::DirectoryCopy {
@@ -291,6 +303,84 @@ fn execute_create_dir(task: &CopyTask) -> Result<String, String> {
     Ok(format!("已创建空目录: {}", task.rel_display))
 }
 
+fn check_source_type(path: &Path, directory: bool) -> Result<(), String> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let expected = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    if !expected || crate::validation::is_link(&meta) {
+        return Err(format!(
+            "源类型不支持或已变化 / Unsupported or changed source: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+// Check each read before writing, so a growing log cannot keep a job alive forever.
+fn checked_read(
+    src: &mut impl Read,
+    buf: &mut [u8],
+    remaining: &mut u64,
+    path: &Path,
+) -> Result<usize, String> {
+    let n = src
+        .read(buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if n as u64 > *remaining || (n == 0 && *remaining != 0) {
+        return Err(format!(
+            "源文件大小已变化 / Source size changed: {}",
+            path.display()
+        ));
+    }
+    *remaining -= n as u64;
+    Ok(n)
+}
+
+/// Reopen both files after staging. This also works with native CopyFileExW,
+/// which doesn't expose the copied bytes to its progress callback.
+pub(crate) fn verify_copy(
+    source: &Path,
+    staged: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(f32),
+) -> Result<(), String> {
+    report(0.0);
+    let mut buf = vec![0; size.clamp(1, 1024 * 1024) as usize];
+    let mut digest = |path: &Path, phase: f32| -> Result<blake3::Hash, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        check_source_type(path, false)?;
+        let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut remaining = size;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let n = checked_read(&mut file, &mut buf, &mut remaining, path)?;
+            if n == 0 {
+                return Ok(hasher.finalize());
+            }
+            hasher.update(&buf[..n]);
+            report((phase + (size - remaining) as f32 / size as f32) / 2.0);
+        }
+    };
+    if digest(source, 0.0)? != digest(staged, 1.0)? {
+        return Err(format!(
+            "BLAKE3 校验失败 / Checksum mismatch: {}",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
 fn execute_copy_file<F>(
     task: &CopyTask,
     config: &AppConfig,
@@ -306,16 +396,17 @@ where
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
     }
 
+    check_source_type(&task.source, false)?;
     let mut src_file = File::open(&task.source).map_err(|e| format!("打开源文件失败: {e}"))?;
     let total_size = src_file
         .metadata()
         .map(|m| m.len())
-        .unwrap_or(task.estimated_bytes);
+        .map_err(|e| format!("{}: {e}", task.source.display()))?;
     let (mut dst_file, tmp_path) = crate::output::create(&task.dest)?;
 
     // 4 MiB sequential buffer — friendly for SMR / HDD throughput
     let mut buf = vec![0u8; 4 * 1024 * 1024];
-    let mut copied: u64 = 0;
+    let mut remaining = total_size;
     let start = Instant::now();
     let mut last_emit = Instant::now();
 
@@ -325,16 +416,14 @@ where
             return Err("已取消".to_string());
         }
 
-        let n = src_file
-            .read(&mut buf)
-            .map_err(|e| format!("读取源文件失败: {e}"))?;
+        let n = checked_read(&mut src_file, &mut buf, &mut remaining, &task.source)?;
         if n == 0 {
             break;
         }
         dst_file
             .write_all(&buf[..n])
             .map_err(|e| format!("写入目标文件失败: {e}"))?;
-        copied += n as u64;
+        let copied = total_size - remaining;
 
         if last_emit.elapsed() >= Duration::from_millis(60) {
             let frac = if total_size == 0 {
@@ -351,7 +440,11 @@ where
                 format_bytes(speed)
             );
             let _ = tx.send(EngineEvent::TaskProgress {
-                item_fraction: frac,
+                item_fraction: if config.verify_copies {
+                    frac / 3.0
+                } else {
+                    frac
+                },
                 detail,
                 active_sub_rel: None,
             });
@@ -362,6 +455,25 @@ where
 
     dst_file.flush().map_err(|e| format!("刷新写入失败: {e}"))?;
     drop(dst_file);
+    drop(src_file);
+
+    if config.verify_copies {
+        verify_copy(&task.source, &tmp_path, total_size, cancel, |fraction| {
+            if fraction == 0.0 || last_emit.elapsed() >= Duration::from_millis(80) {
+                let label = match config.effective_lang() {
+                    Lang::Zh => "BLAKE3 校验中",
+                    Lang::En => "Verifying BLAKE3",
+                };
+                let _ = tx.send(EngineEvent::TaskProgress {
+                    item_fraction: (1.0 + 2.0 * fraction) / 3.0,
+                    detail: format!("{label} {:.0}%", fraction * 100.0),
+                    active_sub_rel: None,
+                });
+                repaint();
+                last_emit = Instant::now();
+            }
+        })?;
+    }
 
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
@@ -373,8 +485,14 @@ where
         config.conflict_policy == ConflictPolicy::Overwrite,
     )?;
 
+    let label = match (config.effective_lang(), config.verify_copies) {
+        (Lang::Zh, true) => "已拷贝并通过 BLAKE3 校验",
+        (Lang::En, true) => "Copied and verified with BLAKE3",
+        (Lang::Zh, false) => "已拷贝",
+        (Lang::En, false) => "Copied",
+    };
     Ok(format!(
-        "已拷贝: {} ({})",
+        "{label}: {} ({})",
         task.rel_display,
         format_bytes(total_size)
     ))
@@ -661,35 +779,29 @@ where
             return Err("已取消".to_string());
         }
 
-        // Only set large_file(true) when an individual file itself >= 4 GiB.
-        // ZipWriter automatically handles >4 GiB total archive offsets & ZIP64 EOCD
-        // without emitting conflicting Zip64 extra fields on small files/directories.
-        if abs_path.is_dir() {
-            let dir_entry = if rel_zip_name.ends_with('/') {
-                rel_zip_name.clone()
-            } else {
-                format!("{rel_zip_name}/")
-            };
-            zip.add_directory(dir_entry, options)
+        let directory = rel_zip_name.ends_with('/');
+        check_source_type(abs_path, directory)?;
+        if directory {
+            zip.add_directory(rel_zip_name, options)
                 .map_err(|e| format!("写入 ZIP 目录项失败: {e}"))?;
             continue;
         }
 
+        // ZipWriter handles archive offsets separately from individual ZIP64 files.
         let entry_options = options.large_file(*file_size >= 0xFFFF_FFFF);
         zip.start_file(rel_zip_name, entry_options)
             .map_err(|e| format!("创建 ZIP 文件项失败 ({rel_zip_name}): {e}"))?;
 
         let mut src =
             File::open(abs_path).map_err(|e| format!("读取源文件失败 ({rel_zip_name}): {e}"))?;
+        let mut remaining = *file_size;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 drop(src);
                 drop(zip);
                 return Err("已取消".to_string());
             }
-            let n = src
-                .read(&mut buf)
-                .map_err(|e| format!("读取源文件失败 ({rel_zip_name}): {e}"))?;
+            let n = checked_read(&mut src, &mut buf, &mut remaining, abs_path)?;
             if n == 0 {
                 break;
             }
@@ -772,9 +884,7 @@ fn collect_zip_entries(
         .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>())
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
-    if entries.is_empty() {
-        out.push((dir.to_path_buf(), format!("{prefix}/"), 0));
-    }
+    let before = out.len();
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".into());
@@ -794,9 +904,14 @@ fn collect_zip_entries(
         let rel = format!("{prefix}/{name}");
         if meta.is_dir() {
             collect_zip_entries(&path, &rel, excludes, cancel, out, skipped_link)?;
-        } else {
+        } else if meta.is_file() {
             out.push((path, rel, meta.len()));
+        } else {
+            return Err(format!("Unsupported file: {}", path.display()));
         }
+    }
+    if out.len() == before {
+        out.push((dir.to_path_buf(), format!("{prefix}/"), 0));
     }
     Ok(())
 }
@@ -993,6 +1108,8 @@ mod tests {
 
         fs::create_dir_all(src.join("proj_zip/node_modules/pkg")).unwrap();
         fs::create_dir_all(src.join("proj_zip/src")).unwrap();
+        fs::create_dir_all(src.join("proj_zip/cache")).unwrap();
+        fs::write(src.join("proj_zip/cache/only.tmp"), "temp").unwrap();
         fs::write(src.join("proj_zip/node_modules/pkg/index.js"), "junk").unwrap();
         fs::write(src.join("proj_zip/src/main.rs"), "fn main() {}").unwrap();
         fs::write(src.join("proj_zip/debug.tmp"), "temp").unwrap();
@@ -1035,6 +1152,8 @@ mod tests {
             .by_name("proj_zip/node_modules/pkg/index.js")
             .is_err());
         assert!(archive.by_name("proj_zip/debug.tmp").is_err());
+        assert!(archive.by_name("proj_zip/cache/").unwrap().is_dir());
+        assert!(archive.by_name("proj_zip/cache/only.tmp").is_err());
 
         // Verify OS directory copy excluded node_modules
         assert!(dst.join("proj_copy/src/app.rs").is_file());
@@ -1081,6 +1200,194 @@ mod tests {
                 fs::read_to_string(dst.join("folder/new.packcopy.tmp")).unwrap(),
                 "user"
             );
+        }
+    }
+
+    #[test]
+    fn blake3_verifies_new_files_including_empty_files_but_not_skips() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        fs::create_dir_all(src.join("dir/sub")).unwrap();
+        fs::create_dir_all(dst.join("dir")).unwrap();
+        let data = vec![42u8; 2 * 1024 * 1024 + 7];
+        fs::write(src.join("file"), &data).unwrap();
+        fs::write(src.join("dir/sub/data"), &data).unwrap();
+        fs::write(src.join("dir/empty"), []).unwrap();
+        fs::write(src.join("dir/existing"), "new").unwrap();
+        fs::write(dst.join("dir/existing"), "old").unwrap();
+        let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+        let config = AppConfig {
+            verify_copies: true,
+            conflict_policy: ConflictPolicy::Skip,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        let events: Vec<_> = rx.iter().collect();
+        assert!(matches!(
+            events.last(),
+            Some(EngineEvent::AllFinished {
+                succeeded: 2,
+                failed: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, EngineEvent::Log(s) if s.contains("BLAKE3")))
+                .count(),
+            2
+        );
+        assert_eq!(fs::read(dst.join("file")).unwrap(), data);
+        assert_eq!(fs::read(dst.join("dir/sub/data")).unwrap(), data);
+        assert_eq!(fs::metadata(dst.join("dir/empty")).unwrap().len(), 0);
+        assert_eq!(fs::read(dst.join("dir/existing")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn cancelling_at_verification_start_avoids_reopening_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = verify_copy(
+            &root.path().join("missing-source"),
+            &root.path().join("missing-copy"),
+            1,
+            &cancel,
+            |_| cancel.store(true, Ordering::Relaxed),
+        );
+        assert_eq!(result.unwrap_err(), "Cancelled");
+    }
+
+    #[test]
+    fn blake3_failure_or_cancellation_preserves_old_file_and_removes_staging() {
+        for interrupt in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let src = root.path().join("src");
+            let dst = root.path().join("dst");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("file"), "good").unwrap();
+            fs::write(dst.join("file"), "previous").unwrap();
+            let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let guard =
+                crate::validation::OutputGuard::prepare(&src, &dst, &tasks, &[], &cancel).unwrap();
+            let config = AppConfig {
+                verify_copies: true,
+                conflict_policy: ConflictPolicy::Overwrite,
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::channel();
+            let rx = std::sync::Mutex::new(rx);
+            let folder = dst.clone();
+            let stop = cancel.clone();
+            let repaint = Arc::new(move || {
+                if rx.lock().unwrap().try_iter().any(|e| matches!(e, EngineEvent::TaskProgress {detail, ..} if detail.contains("BLAKE3"))) {
+                    if interrupt {
+                        stop.store(true, Ordering::Relaxed);
+                    } else {
+                        let staged = fs::read_dir(&folder).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".packcopy-")).unwrap();
+                        fs::write(staged.path(), "oops").unwrap();
+                    }
+                }
+            });
+            let error =
+                execute_copy_file(&tasks[0], &config, &cancel, &tx, &repaint, &guard).unwrap_err();
+            assert!(
+                error.contains(if interrupt {
+                    "Cancelled"
+                } else {
+                    "Checksum mismatch"
+                }),
+                "{error}"
+            );
+            assert_eq!(fs::read(dst.join("file")).unwrap(), b"previous");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn skip_does_not_accept_directories_as_files_or_archives() {
+        let base = tempfile::tempdir().unwrap();
+        let src = base.path().join("src");
+        let dst = base.path().join("dst");
+        fs::create_dir_all(src.join("photos")).unwrap();
+        fs::write(src.join("notes"), "new").unwrap();
+        for name in ["photos.zip", "notes"] {
+            fs::create_dir_all(dst.join(name)).unwrap();
+            fs::write(dst.join(name).join("keep"), "old").unwrap();
+        }
+        let mut nodes = scan_source_root(&src).unwrap();
+        nodes
+            .iter_mut()
+            .find(|n| n.is_dir)
+            .unwrap()
+            .set_compress_only(true);
+        let tasks = build_copy_plan(&nodes, &dst, "zip");
+        let (tx, rx) = mpsc::channel();
+        let config = AppConfig {
+            conflict_policy: ConflictPolicy::Skip,
+            ..Default::default()
+        };
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        assert!(rx.iter().any(|e| matches!(
+            e,
+            EngineEvent::AllFinished {
+                failed: 2,
+                skipped: 0,
+                ..
+            }
+        )));
+        for name in ["photos.zip", "notes"] {
+            assert_eq!(fs::read(dst.join(name).join("keep")).unwrap(), b"old");
+        }
+    }
+
+    #[test]
+    fn zip_rejects_source_size_changes_after_scan_and_preserves_previous_archive() {
+        for replacement in ["", "longer"] {
+            let base = tempfile::tempdir().unwrap();
+            let src = base.path().join("src");
+            let dst = base.path().join("dst");
+            fs::create_dir_all(src.join("A")).unwrap();
+            fs::create_dir(&dst).unwrap();
+            let input = src.join("A/data");
+            fs::write(&input, "data").unwrap();
+            fs::write(dst.join("A.zip"), "previous").unwrap();
+            let mut nodes = scan_source_root(&src).unwrap();
+            nodes[0].set_compress_only(true);
+            let tasks = build_copy_plan(&nodes, &dst, "zip");
+            let (tx, _rx) = mpsc::channel();
+            let config = AppConfig {
+                conflict_policy: ConflictPolicy::Overwrite,
+                ..Default::default()
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let guard =
+                crate::validation::OutputGuard::prepare(&src, &dst, &tasks, &[], &cancel).unwrap();
+            // ZIP emits initial progress after collecting sizes and before reading data.
+            let repaint = Arc::new(move || fs::write(&input, replacement).unwrap());
+            let err = execute_compress_zip(&tasks[0], &config, &cancel, &tx, &repaint, &guard)
+                .unwrap_err();
+            assert!(err.contains("Source size changed"), "{err}");
+            assert_eq!(fs::read(dst.join("A.zip")).unwrap(), b"previous");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
         }
     }
 

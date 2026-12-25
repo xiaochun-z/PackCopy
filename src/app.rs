@@ -975,7 +975,7 @@ impl PackCopyApp {
                         ConflictPolicy::Overwrite => t.settings_conflict_overwrite,
                         ConflictPolicy::Skip => t.skip_label,
                     };
-                    let detail = match lang {
+                    let mut detail = match lang {
                         Lang::Zh => {
                             format!("续传目标 {}  ·  冲突策略：{}", session.dest_path, label)
                         }
@@ -983,6 +983,16 @@ impl PackCopyApp {
                             format!("Resume to {}  ·  On conflict: {}", session.dest_path, label)
                         }
                     };
+                    let verify = session
+                        .run_options
+                        .as_ref()
+                        .map_or(self.config.verify_copies, |o| o.verify_copies);
+                    detail.push_str(match (lang, verify) {
+                        (Lang::Zh, true) => "  ·  BLAKE3 校验开启",
+                        (Lang::Zh, false) => "  ·  BLAKE3 校验关闭",
+                        (Lang::En, true) => "  ·  BLAKE3 on",
+                        (Lang::En, false) => "  ·  BLAKE3 off",
+                    });
                     let task_count = session.saved_tasks.len();
                     ui.add_space(4.0);
                     ui.colored_label(
@@ -1418,6 +1428,7 @@ impl PackCopyApp {
         let mut open = self.show_settings;
         egui::Window::new(format!("{} {}", icon::GEAR, t.settings_title))
             .open(&mut open)
+            .vscroll(true)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1626,6 +1637,9 @@ impl PackCopyApp {
                     );
                 });
 
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.settings_draft.verify_copies, t.verify_copies);
+                ui.label(RichText::new(t.verify_hint).small().weak());
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui.button(t.settings_save_btn).clicked() {

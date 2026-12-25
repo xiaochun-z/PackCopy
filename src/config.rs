@@ -25,6 +25,7 @@ pub struct AppConfig {
     pub exclude_enabled: bool,
     pub exclude_patterns: String,
     pub conflict_policy: ConflictPolicy,
+    pub verify_copies: bool,
     pub last_source: String,
     pub last_dest: String,
 }
@@ -45,6 +46,7 @@ impl Default for AppConfig {
                 "node_modules\n.venv\n__pycache__\n$RECYCLE.BIN\nSystem Volume Information"
                     .to_string(),
             conflict_policy: ConflictPolicy::Skip,
+            verify_copies: false,
             last_source: String::new(),
             last_dest: String::new(),
         }
