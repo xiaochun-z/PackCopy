@@ -74,6 +74,7 @@ pub enum EngineEvent {
     TaskFinished {
         status: TaskResultStatus,
         source_rel: String,
+        dest: PathBuf,
     },
     AllFinished {
         succeeded: usize,
@@ -188,6 +189,7 @@ pub fn execute_prepared<F>(
             skipped += 1;
             let _ = tx.send(EngineEvent::LinkSkipped(task.source.clone()));
             let _ = tx.send(EngineEvent::TaskFinished {
+                dest: task.dest.clone(),
                 status: TaskResultStatus::Skipped,
                 source_rel: task.source_rel.clone(),
             });
@@ -201,6 +203,7 @@ pub fn execute_prepared<F>(
                 Lang::En => format!("Excluded: {}", task.rel_display),
             };
             let _ = tx.send(EngineEvent::TaskFinished {
+                dest: task.dest.clone(),
                 status: TaskResultStatus::Skipped,
                 source_rel: task.source_rel.clone(),
             });
@@ -232,6 +235,7 @@ pub fn execute_prepared<F>(
                 Lang::En => format!("Skipped existing: {}", task.rel_display),
             };
             let _ = tx.send(EngineEvent::TaskFinished {
+                dest: task.dest.clone(),
                 status: TaskResultStatus::Skipped,
                 source_rel: task.source_rel.clone(),
             });
@@ -271,6 +275,7 @@ pub fn execute_prepared<F>(
             Ok(msg) => {
                 succeeded += 1;
                 let _ = tx.send(EngineEvent::TaskFinished {
+                    dest: task.dest.clone(),
                     status: TaskResultStatus::Succeeded,
                     source_rel: task.source_rel.clone(),
                 });
@@ -280,6 +285,7 @@ pub fn execute_prepared<F>(
                 failed += 1;
                 let msg = format!("失败 [{}]: {}", task.rel_display, err);
                 let _ = tx.send(EngineEvent::TaskFinished {
+                    dest: task.dest.clone(),
                     status: TaskResultStatus::Failed,
                     source_rel: task.source_rel.clone(),
                 });

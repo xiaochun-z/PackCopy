@@ -475,9 +475,11 @@ impl PackCopyApp {
             return;
         }
         let needs_compress = tasks.iter().any(|t| t.kind == TaskKind::Compress);
-        let has_7z = is_seven_zip_available(&config.seven_zip_path);
-        self.seven_zip_ok = has_7z;
-        if needs_compress && !has_7z {
+        // New plans already checked availability when choosing the archive extension.
+        if is_resume && needs_compress {
+            self.seven_zip_ok = is_seven_zip_available(&config.seven_zip_path);
+        }
+        if needs_compress && !self.seven_zip_ok {
             if tasks.iter().any(|t| {
                 t.kind == TaskKind::Compress
                     && t.dest
@@ -500,6 +502,7 @@ impl PackCopyApp {
         self.cancel_flag.store(false, Ordering::Relaxed);
         let cancel = self.cancel_flag.clone();
         let wake = ctx.clone();
+        self.total_tasks = tasks.len();
         self.pending_run = Some(PendingRun {
             tasks,
             snapshot: full_snapshot,
@@ -508,6 +511,9 @@ impl PackCopyApp {
             result,
         });
         self.is_running = true;
+        self.completed_tasks = 0;
+        self.current_item_fraction = 0.0;
+        self.last_elapsed_secs = 0;
         self.current_task_label = match lang {
             Lang::Zh => "正在检查目标路径",
             Lang::En => "Checking destination paths",
@@ -617,7 +623,16 @@ impl PackCopyApp {
     fn poll_background(&mut self) {
         let lang = self.lang();
         if let Some(rx) = &self.scan_rx {
-            if let Ok(result) = rx.try_recv() {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(match lang {
+                    Lang::Zh => "扫描意外中断，请重新扫描。",
+                    Lang::En => "Scan stopped unexpectedly. Scan again to retry.",
+                }
+                .into())),
+            };
+            if let Some(result) = result {
                 self.scanning_source = false;
                 self.scan_rx = None;
                 match result {
@@ -665,7 +680,30 @@ impl PackCopyApp {
         let mut need_refresh_dest = false;
         let mut need_save_progress = false;
         if let Some(rx) = &self.engine_rx {
-            while let Ok(ev) = rx.try_recv() {
+            loop {
+                let ev = match rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // Drain queued completions first. Without AllFinished the
+                        // remaining plan must stay resumable, even on shutdown.
+                        let msg = match lang {
+                            Lang::Zh => "复制线程意外停止，未完成的任务可续传。",
+                            Lang::En => {
+                                "Worker stopped unexpectedly. Resume to retry unfinished tasks."
+                            }
+                        };
+                        if let Some(rel) = self.current_source_rel.take() {
+                            self.failed_rel_paths.insert(rel);
+                        }
+                        self.current_task_label = msg.into();
+                        self.logs.push(msg.into());
+                        self.status_banner = Some((msg.into(), true));
+                        self.dest_probe_cache.clear();
+                        finished_info = Some((true, 0));
+                        break;
+                    }
+                };
                 match ev {
                     EngineEvent::Started {
                         total_tasks,
@@ -721,6 +759,9 @@ impl PackCopyApp {
                                     first_child_under(parent, &new_sub),
                                 ) {
                                     if prev_child != new_child {
+                                        self.dest_probe_cache.remove(
+                                            &Path::new(self.dest_path.trim()).join(&prev_child),
+                                        );
                                         self.in_run_done_subdirs.insert(prev_child);
                                         self.logs.push(match self.lang() {
                                             Lang::Zh => format!("  ↳ 拷贝子目录: {new_child}"),
@@ -728,7 +769,6 @@ impl PackCopyApp {
                                                 format!("  ↳ Copying subfolder: {new_child}")
                                             }
                                         });
-                                        need_refresh_dest = true;
                                     }
                                 }
                             } else if let Some(parent) = self.current_source_rel.as_deref() {
@@ -742,8 +782,13 @@ impl PackCopyApp {
                             self.current_sub_rel = Some(new_sub);
                         }
                     }
-                    EngineEvent::TaskFinished { status, source_rel } => {
+                    EngineEvent::TaskFinished {
+                        status,
+                        source_rel,
+                        dest,
+                    } => {
                         self.completed_tasks += 1;
+                        self.current_task_kind = None;
                         self.current_item_fraction = 1.0;
                         if self.current_source_rel.as_deref() == Some(source_rel.as_str()) {
                             self.current_source_rel = None;
@@ -756,7 +801,10 @@ impl PackCopyApp {
                                 self.completed_rel_paths.insert(source_rel);
                                 need_save_progress = true;
                             }
-                            need_refresh_dest = true;
+                            // Only the output and newly created parents can change.
+                            for path in dest.ancestors() {
+                                self.dest_probe_cache.remove(path);
+                            }
                         } else if status == TaskResultStatus::Failed && !source_rel.is_empty() {
                             self.failed_rel_paths.insert(source_rel);
                         }
@@ -768,14 +816,6 @@ impl PackCopyApp {
                         cancelled,
                     } => {
                         finished_info = Some((cancelled, failed));
-                        self.is_running = false;
-                        if let Some(started) = self.run_started_at.take() {
-                            self.last_elapsed_secs = started.elapsed().as_secs();
-                        }
-                        self.current_source_rel = None;
-                        self.current_sub_rel = None;
-                        self.in_run_done_subdirs.clear();
-                        self.current_task_kind = None;
                         self.current_item_fraction = if cancelled {
                             self.current_item_fraction
                         } else {
@@ -802,10 +842,10 @@ impl PackCopyApp {
                             });
                         }
                         self.current_task_label = summary.clone();
-                        self.current_task_detail.clear();
                         self.logs.push(format!("=== {summary} ==="));
                         self.status_banner = Some((summary, failed > 0));
                         need_refresh_dest = true;
+                        break;
                     }
                     EngineEvent::LinkSkipped(path) => {
                         self.skipped_links += 1;
@@ -828,6 +868,15 @@ impl PackCopyApp {
             }
         }
         if let Some((cancelled, failed)) = finished_info {
+            self.is_running = false;
+            if let Some(started) = self.run_started_at.take() {
+                self.last_elapsed_secs = started.elapsed().as_secs();
+            }
+            self.current_source_rel = None;
+            self.current_sub_rel = None;
+            self.in_run_done_subdirs.clear();
+            self.current_task_kind = None;
+            self.current_task_detail.clear();
             self.engine_rx = None;
             if let Some(handle) = self.worker_handle.take() {
                 let _ = handle.join();
@@ -843,10 +892,7 @@ impl PackCopyApp {
             self.progress_dirty = true;
         }
         if need_refresh_dest {
-            self.dest_probe_cache.clear();
-            if !self.is_running {
-                self.refresh_dest();
-            }
+            self.refresh_dest();
         }
     }
 
@@ -1046,6 +1092,18 @@ impl PackCopyApp {
         });
     }
 
+    fn total_fraction(&self) -> f32 {
+        if self.total_tasks == 0 {
+            return 0.0;
+        }
+        // Directory progress describes one child, not the entire directory.
+        let partial = match self.current_task_kind {
+            None | Some(TaskKind::CopyDir) => 0.0,
+            Some(_) => self.current_item_fraction,
+        };
+        ((self.completed_tasks as f32 + partial) / self.total_tasks as f32).clamp(0.0, 1.0)
+    }
+
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let t = tr(self.lang());
         egui::TopBottomPanel::bottom("bottom_panel")
@@ -1055,19 +1113,7 @@ impl PackCopyApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
-                let item_contribution = if self.current_task_kind == Some(TaskKind::CopyDir) {
-                    0.0
-                } else {
-                    self.current_item_fraction
-                };
-                let total_frac = if self.total_tasks == 0 {
-                    0.0
-                } else if !self.is_running && self.completed_tasks >= self.total_tasks {
-                    1.0
-                } else {
-                    ((self.completed_tasks as f32 + item_contribution) / self.total_tasks as f32)
-                        .clamp(0.0, 1.0)
-                };
+                let total_frac = self.total_fraction();
 
                 let elapsed_secs = self
                     .run_started_at
@@ -1686,6 +1732,10 @@ impl eframe::App for PackCopyApp {
         self.poll_preflight(ctx);
         self.poll_background();
         self.poll_checkpoint(ctx);
+        if self.scanning_source || self.is_running {
+            // A panicking thread can drop its sender before requesting a repaint.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         self.render_top_bar(ctx);
         self.render_bottom_panel(ctx);
         self.render_dual_panes(ctx);
@@ -2521,6 +2571,83 @@ mod tests {
         assert!(is_same_or_nested_dest(r"D:\backup", r"D:\backup\sub"));
         assert!(!is_same_or_nested_dest(r"D:\backup", r"D:\backup2"));
         assert!(!is_same_or_nested_dest(r"D:\", r"E:\doc\backup"));
+    }
+
+    #[test]
+    fn interrupted_scan_releases_controls_without_authorizing_a_copy() {
+        let mut app = PackCopyApp::new();
+        app.scanning_source = true;
+        let (tx, rx) = mpsc::channel();
+        app.scan_rx = Some(rx);
+        drop(tx);
+        app.poll_background();
+        assert!(!app.scanning_source && app.scan_rx.is_none());
+        assert!(app.scanned_source_path.is_empty());
+        assert!(matches!(app.status_banner, Some((_, true))));
+    }
+
+    #[test]
+    fn completion_updates_only_affected_previews_and_counts_once() {
+        let mut app = PackCopyApp::new();
+        let (tx, rx) = mpsc::channel();
+        app.engine_rx = Some(rx);
+        app.is_running = true;
+        app.total_tasks = 2;
+        app.current_task_kind = Some(TaskKind::Compress);
+        app.current_source_rel = Some("dir/a".into());
+        for path in ["out/dir", "out/dir/a.zip", "out/dir/b"] {
+            app.dest_probe_cache.insert(path.into(), DestProbe::Missing);
+        }
+        tx.send(EngineEvent::TaskFinished {
+            status: TaskResultStatus::Succeeded,
+            source_rel: "dir/a".into(),
+            dest: "out/dir/a.zip".into(),
+        })
+        .unwrap();
+        app.poll_background();
+        assert!(app.is_running);
+        assert_eq!(app.total_fraction(), 0.5);
+        assert_eq!(app.dest_probe_cache.len(), 1);
+        assert!(app.dest_probe_cache.contains_key(Path::new("out/dir/b")));
+    }
+
+    #[test]
+    fn lost_worker_drains_completed_events_and_keeps_the_plan() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("first"), "a").unwrap();
+        fs::write(root.path().join("second"), "b").unwrap();
+        let mut app = PackCopyApp::new();
+        // Leave the scan path unset so this test never writes the user's session.
+        app.source_path = root.path().display().to_string();
+        app.source_tree = scan_source_root(root.path()).unwrap();
+        app.active_tasks_snapshot =
+            Arc::new(build_copy_plan(&app.source_tree, Path::new("out"), "zip"));
+        app.completed_rel_paths.clear();
+        app.is_running = true;
+        app.total_tasks = 2;
+        let (tx, rx) = mpsc::channel();
+        app.engine_rx = Some(rx);
+        tx.send(EngineEvent::TaskFinished {
+            status: TaskResultStatus::Succeeded,
+            source_rel: "first".into(),
+            dest: "out/first".into(),
+        })
+        .unwrap();
+        tx.send(EngineEvent::TaskStarted {
+            label: "second".into(),
+            source_rel: "second".into(),
+            kind: TaskKind::CopyFile,
+        })
+        .unwrap();
+        drop(tx);
+        app.poll_background();
+        assert!(!app.is_running && app.engine_rx.is_none());
+        assert!(app.failed_rel_paths.contains("second"));
+        assert!(matches!(app.status_banner, Some((_, true))));
+        let snapshot = app.current_session(true);
+        assert_eq!(snapshot.saved_tasks.len(), 2);
+        assert_eq!(snapshot.completed_paths, ["first"]);
+        assert_eq!(app.total_fraction(), 0.5);
     }
 
     #[test]
