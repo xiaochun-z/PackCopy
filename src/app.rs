@@ -47,11 +47,46 @@ enum RowRunState {
     Failed,
 }
 
-struct PendingRun {
-    tasks: Vec<CopyTask>,
+// Validate and checkpoint the whole plan, but execute only pending indices on resume.
+struct TaskQueue {
     snapshot: Arc<Vec<CopyTask>>,
+    pending: Option<Vec<usize>>,
+}
+
+impl TaskQueue {
+    fn new(tasks: Vec<CopyTask>) -> Self {
+        Self {
+            snapshot: Arc::new(tasks),
+            pending: None,
+        }
+    }
+
+    fn resume(snapshot: Arc<Vec<CopyTask>>, completed: &HashSet<String>) -> Self {
+        let pending = (!completed.is_empty()).then(|| {
+            snapshot
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| !completed.contains(&task.source_rel))
+                .map(|(i, _)| i)
+                .collect()
+        });
+        Self { snapshot, pending }
+    }
+
+    fn len(&self) -> usize {
+        self.pending.as_ref().map_or(self.snapshot.len(), Vec::len)
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &CopyTask> + Clone {
+        (0..self.len())
+            .map(|i| &self.snapshot[self.pending.as_ref().map_or(i, |indices| indices[i])])
+    }
+}
+
+struct PendingRun {
+    tasks: TaskQueue,
     config: AppConfig,
-    is_resume: bool,
+    resume_completed: Option<HashSet<String>>,
     result: Receiver<Result<validation::OutputGuard, String>>,
 }
 
@@ -92,7 +127,7 @@ pub struct PackCopyApp {
     logs: Vec<String>,
     status_banner: Option<(String, bool)>,
 
-    pending_restore_session: Option<SavedSession>,
+    pending_restore_session: Option<Arc<SavedSession>>,
     resumable_session: Option<SavedSession>,
     active_tasks_snapshot: Arc<Vec<CopyTask>>,
     checkpoint: Option<thread::JoinHandle<Result<(), String>>>,
@@ -173,7 +208,7 @@ impl PackCopyApp {
             last_elapsed_secs: 0,
             logs: Vec::new(),
             status_banner: None,
-            pending_restore_session: saved_session,
+            pending_restore_session: saved_session.map(Arc::new),
             resumable_session,
             active_tasks_snapshot: Arc::default(),
             checkpoint: None,
@@ -273,7 +308,7 @@ impl PackCopyApp {
             self.dest_probe_cache.clear();
         }
         if self.scanned_source_path == trimmed {
-            self.pending_restore_session = Some(self.current_session(false));
+            self.pending_restore_session = Some(Arc::new(self.current_session(false)));
         }
         // Only a successful scan can authorize execution for this input.
         self.scanned_source_path.clear();
@@ -293,9 +328,17 @@ impl PackCopyApp {
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
         let ctx_clone = ctx.clone();
+        // Keep a shared copy available for retry if the scan fails or is superseded.
+        let restore = self.pending_restore_session.clone();
 
         thread::spawn(move || {
-            let res = scan_source_root(&PathBuf::from(&trimmed));
+            let root = Path::new(&trimmed);
+            let res = scan_source_root(root).map(|mut nodes| {
+                if let Some(session) = restore.filter(|s| s.source_path.trim() == trimmed) {
+                    session.apply_to_tree(root, &mut nodes);
+                }
+                nodes
+            });
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -358,13 +401,7 @@ impl PackCopyApp {
             return;
         }
 
-        self.launch_tasks(
-            ctx,
-            tasks.clone(),
-            Arc::new(tasks),
-            self.config.clone(),
-            false,
-        );
+        self.launch_tasks(ctx, TaskQueue::new(tasks), self.config.clone(), None);
     }
 
     fn resume_saved_session(&mut self, ctx: &egui::Context) {
@@ -388,25 +425,18 @@ impl PackCopyApp {
             return;
         }
         session.mark_repairs();
-        self.completed_rel_paths = session.verified_completed();
-        let remaining_tasks: Vec<CopyTask> = session
-            .saved_tasks
-            .iter()
-            .filter(|t| !self.completed_rel_paths.contains(&t.source_rel))
-            .cloned()
-            .collect();
+        let completed = session.verified_completed();
+        let remaining_tasks = TaskQueue::resume(session.saved_tasks, &completed);
 
-        if remaining_tasks.is_empty() {
+        if remaining_tasks.len() == 0 {
+            self.completed_rel_paths = completed;
             self.resumable_session = None;
             self.status_banner = Some((t.msg_all_already_done.to_string(), false));
             self.save_current_session(false);
             return;
         }
 
-        let skipped_before = session
-            .saved_tasks
-            .len()
-            .saturating_sub(remaining_tasks.len());
+        let skipped_before = remaining_tasks.snapshot.len() - remaining_tasks.len();
         if skipped_before > 0 {
             self.logs.push(match self.lang() {
                 Lang::Zh => format!(
@@ -428,13 +458,7 @@ impl PackCopyApp {
         } else {
             resume_config.conflict_policy = ConflictPolicy::Skip;
         }
-        self.launch_tasks(
-            ctx,
-            remaining_tasks,
-            session.saved_tasks,
-            resume_config,
-            true,
-        );
+        self.launch_tasks(ctx, remaining_tasks, resume_config, Some(completed));
     }
 
     fn begin_run(&mut self, config: &AppConfig, is_resume: bool) {
@@ -447,36 +471,15 @@ impl PackCopyApp {
     fn launch_tasks(
         &mut self,
         ctx: &egui::Context,
-        tasks: Vec<CopyTask>,
-        full_snapshot: Arc<Vec<CopyTask>>,
+        tasks: TaskQueue,
         config: AppConfig,
-        is_resume: bool,
+        resume_completed: Option<HashSet<String>>,
     ) {
         let lang = config.effective_lang();
         let t = tr(lang);
-        match validation::nested(
-            Path::new(self.source_path.trim()),
-            Path::new(self.dest_path.trim()),
-            &full_snapshot,
-        ) {
-            Ok(false) => {}
-            Ok(true) => {
-                self.status_banner = Some((t.err_nested_dest.into(), true));
-                return;
-            }
-            Err(e) => {
-                self.status_banner = Some((e.to_string(), true));
-                return;
-            }
-        }
-        if let Some(path) = validation::collision(&full_snapshot, &config.active_exclude_patterns())
-        {
-            self.status_banner = Some((format!("{} {}", t.err_conflict, path.display()), true));
-            return;
-        }
         let needs_compress = tasks.iter().any(|t| t.kind == TaskKind::Compress);
         // New plans already checked availability when choosing the archive extension.
-        if is_resume && needs_compress {
+        if resume_completed.is_some() && needs_compress {
             self.seven_zip_ok = is_seven_zip_available(&config.seven_zip_path);
         }
         if needs_compress && !self.seven_zip_ok {
@@ -496,7 +499,7 @@ impl PackCopyApp {
         // validation succeeds. Cancel/close during preflight is a no-op on disk.
         let src = PathBuf::from(self.source_path.trim());
         let dst = PathBuf::from(self.dest_path.trim());
-        let plan = full_snapshot.clone();
+        let plan = tasks.snapshot.clone();
         let patterns = config.active_exclude_patterns();
         let (tx, result) = mpsc::channel();
         self.cancel_flag.store(false, Ordering::Relaxed);
@@ -505,9 +508,8 @@ impl PackCopyApp {
         self.total_tasks = tasks.len();
         self.pending_run = Some(PendingRun {
             tasks,
-            snapshot: full_snapshot,
             config,
-            is_resume,
+            resume_completed,
             result,
         });
         self.is_running = true;
@@ -522,9 +524,19 @@ impl PackCopyApp {
         self.current_task_detail.clear();
         self.status_banner = None;
         thread::spawn(move || {
-            let _ = tx.send(validation::OutputGuard::prepare(
-                &src, &dst, &plan, &patterns, &cancel,
-            ));
+            let check = || {
+                if validation::nested(&src, &dst, &plan).map_err(|e| e.to_string())? {
+                    return Err(t.err_nested_dest.into());
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                if let Some(path) = validation::collision(&plan, &patterns) {
+                    return Err(format!("{} {}", t.err_conflict, path.display()));
+                }
+                validation::OutputGuard::prepare(&src, &dst, &plan, &patterns, &cancel)
+            };
+            let _ = tx.send(check());
             wake.request_repaint();
         });
     }
@@ -540,9 +552,8 @@ impl PackCopyApp {
         };
         let PendingRun {
             tasks,
-            snapshot: full_snapshot,
             config,
-            is_resume,
+            resume_completed,
             ..
         } = self.pending_run.take().unwrap();
         let lang = config.effective_lang();
@@ -567,13 +578,17 @@ impl PackCopyApp {
             }
         };
         self.skipped_links = 0;
+        let is_resume = resume_completed.is_some();
+        if let Some(completed) = resume_completed {
+            self.completed_rel_paths = completed;
+        }
         self.begin_run(&config, is_resume);
         self.resumable_session = None;
         self.failed_rel_paths.clear();
         self.current_source_rel = None;
         self.current_sub_rel = None;
         self.in_run_done_subdirs.clear();
-        self.active_tasks_snapshot = full_snapshot.clone();
+        self.active_tasks_snapshot = tasks.snapshot.clone();
         self.is_running = true;
         self.save_current_session(true);
         self.run_started_at = Some(Instant::now());
@@ -614,7 +629,7 @@ impl PackCopyApp {
         let ctx_clone = ctx.clone();
 
         self.worker_handle = Some(thread::spawn(move || {
-            execute_prepared(&tasks, guard, config, cancel, tx, move || {
+            execute_prepared(tasks.iter(), guard, config, cancel, tx, move || {
                 ctx_clone.request_repaint();
             });
         }));
@@ -636,18 +651,12 @@ impl PackCopyApp {
                 self.scanning_source = false;
                 self.scan_rx = None;
                 match result {
-                    Ok(mut nodes) => {
+                    Ok(nodes) => {
                         let count = nodes.len();
-                        let mut restored_msg = false;
-                        if let Some(session) = self.pending_restore_session.take() {
-                            if session.source_path.trim() == self.source_path.trim() {
-                                session.apply_to_tree(
-                                    &PathBuf::from(self.source_path.trim()),
-                                    &mut nodes,
-                                );
-                                restored_msg = true;
-                            }
-                        }
+                        let restored_msg = self
+                            .pending_restore_session
+                            .take()
+                            .is_some_and(|s| s.source_path.trim() == self.source_path.trim());
                         self.scanned_source_path = self.source_path.trim().to_owned();
                         self.source_tree = nodes;
                         self.status_banner = Some((
@@ -2792,6 +2801,56 @@ mod tests {
     }
 
     #[test]
+    fn resume_shares_the_full_plan_but_executes_only_pending_indices_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        fs::write(dst.join("b"), "edited").unwrap();
+        let nodes = scan_source_root(&src).unwrap();
+        let queue = TaskQueue::new(build_copy_plan(&nodes, &dst, "zip"));
+        let config = AppConfig {
+            conflict_policy: ConflictPolicy::Overwrite,
+            ..Default::default()
+        };
+        let mut saved = SavedSession {
+            saved_tasks: queue.snapshot.clone(),
+            completed_paths: vec!["b".into(), "c".into()],
+            run_options: Some(RunOptions::capture(&config)),
+            ..Default::default()
+        };
+        saved.mark_repairs();
+        let completed = saved.verified_completed();
+        let pending = TaskQueue::resume(saved.saved_tasks, &completed);
+        assert!(Arc::ptr_eq(&queue.snapshot, &pending.snapshot));
+        assert_eq!(queue.len(), 4);
+        assert_eq!(pending.len(), 3);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard =
+            validation::OutputGuard::prepare(&src, &dst, &pending.snapshot, &[], &cancel).unwrap();
+        let (tx, rx) = mpsc::channel();
+        execute_prepared(pending.iter(), guard, config, cancel, tx, || {});
+        let mut started = Vec::new();
+        for ev in rx {
+            match ev {
+                EngineEvent::Started {
+                    total_tasks,
+                    total_bytes,
+                } => assert_eq!((total_tasks, total_bytes), (3, 3)),
+                EngineEvent::TaskStarted { source_rel, .. } => started.push(source_rel),
+                _ => {}
+            }
+        }
+        assert_eq!(started, ["a", "c", "d"]);
+        assert_eq!(fs::read(dst.join("b")).unwrap(), b"edited");
+        assert_eq!(fs::read(dst.join("c")).unwrap(), b"c");
+    }
+
+    #[test]
     fn new_run_never_inherits_completed_paths() {
         let mut app = PackCopyApp::new();
         let config = app.config.clone();
@@ -2863,10 +2922,9 @@ mod tests {
         let ctx = egui::Context::default();
         app.launch_tasks(
             &ctx,
-            tasks.clone(),
-            Arc::new(tasks),
+            TaskQueue::new(tasks),
             AppConfig::default(),
-            false,
+            Some(HashSet::new()),
         );
         assert!(app.pending_run.is_some());
         let limit = Instant::now() + Duration::from_secs(5);

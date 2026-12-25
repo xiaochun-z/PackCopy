@@ -71,12 +71,18 @@ impl SavedSession {
             .run_options
             .as_ref()
             .is_some_and(|o| o.staged_directories);
-        for task in Arc::make_mut(&mut self.saved_tasks) {
-            if legacy && task.kind == TaskKind::CopyDir && !done.contains(&task.source_rel) {
-                task.verify_legacy = true;
+        // Keep the shared plan intact unless a directory actually needs a new flag.
+        for index in 0..self.saved_tasks.len() {
+            let task = &self.saved_tasks[index];
+            if task.kind != TaskKind::CopyDir {
+                continue;
             }
-            if task.kind == TaskKind::CopyDir && done.contains(&task.source_rel) {
-                task.repair_only = true;
+            // Snapshots without run options may list unrelated or skipped outputs.
+            let completed = self.run_options.is_some() && done.contains(&task.source_rel);
+            if legacy && !completed && !task.verify_legacy {
+                Arc::make_mut(&mut self.saved_tasks)[index].verify_legacy = true;
+            } else if completed && !task.repair_only {
+                Arc::make_mut(&mut self.saved_tasks)[index].repair_only = true;
             }
         }
     }
@@ -90,12 +96,16 @@ impl SavedSession {
         self.saved_tasks
             .iter()
             .filter(|t| {
-                done.contains(&t.source_rel)
-                    && match t.kind {
-                        TaskKind::CopyDir => false,
-                        TaskKind::CreateDir => t.dest.is_dir(),
-                        TaskKind::CopyFile | TaskKind::Compress => t.dest.is_file(),
-                    }
+                t.kind != TaskKind::CopyDir
+                    && done.contains(&t.source_rel)
+                    && t.dest.symlink_metadata().is_ok_and(|meta| {
+                        !crate::validation::is_link(&meta)
+                            && if t.kind == TaskKind::CreateDir {
+                                meta.is_dir()
+                            } else {
+                                meta.is_file()
+                            }
+                    })
             })
             .map(|t| t.source_rel.clone())
             .collect()
@@ -149,14 +159,16 @@ impl SavedSession {
 
 fn collect_tree_state(nodes: &[FileNode], session: &mut SelectionState) {
     for node in nodes {
-        let key = normalize_rel_path(&node.rel_path);
-        if !node.selected {
-            session.unselected_paths.push(key.clone());
-        } else if node.compress {
-            session.compressed_paths.push(key.clone());
-        }
-        if node.is_dir && node.expanded {
-            session.expanded_paths.push(key);
+        if !node.selected || node.compress || (node.is_dir && node.expanded) {
+            let key = normalize_rel_path(&node.rel_path);
+            if node.is_dir && node.expanded {
+                session.expanded_paths.push(key.clone());
+            }
+            if !node.selected {
+                session.unselected_paths.push(key);
+            } else if node.compress {
+                session.compressed_paths.push(key);
+            }
         }
         if let Some(pending) = &node.deferred {
             session

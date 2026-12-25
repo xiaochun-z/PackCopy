@@ -284,13 +284,13 @@ fn scan_dir_one_level(
         });
     }
 
-    nodes.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
+    sort_nodes(&mut nodes);
     Ok(nodes)
+}
+
+fn sort_nodes(nodes: &mut [FileNode]) {
+    // The virtualized preview relies on directories preceding all files.
+    nodes.sort_by_cached_key(|node| (!node.is_dir, node.name.to_lowercase()));
 }
 
 pub fn count_dest_entries(dest: &Path) -> usize {
@@ -441,6 +441,33 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_scan_order_and_plan_are_stable() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("seed"), "x").unwrap();
+        let seed = scan_source_root(root.path()).unwrap().pop().unwrap();
+        let mut nodes: Vec<_> = (0..20_000)
+            .map(|i| {
+                let mut n = seed.clone();
+                let id = (i * 7919) % 20_000;
+                n.name = format!("备份-{id:05}-File.txt");
+                n.rel_path = n.name.clone().into();
+                n.path = root.path().join(&n.name);
+                n.is_dir = id % 100 == 0;
+                n
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        sort_nodes(&mut nodes);
+        println!("20k sort: {:?}", start.elapsed());
+        assert!(nodes[..200].iter().all(|n| n.is_dir));
+        assert!(nodes[200..].iter().all(|n| !n.is_dir));
+        assert_eq!(nodes[200].name, "备份-00001-File.txt");
+        let tasks = build_copy_plan(&nodes, Path::new("dest"), "zip");
+        assert_eq!(tasks.len(), nodes.len());
+        assert!(tasks.last().unwrap().dest.ends_with("备份-19999-File.txt"));
+    }
 
     #[test]
     fn test_shallow_scan_lazy_expand_and_compress_subdirs() {

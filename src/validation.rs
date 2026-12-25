@@ -130,6 +130,12 @@ impl OutputGuard {
                 task.dest.file_name(),
                 task.dest.symlink_metadata(),
             ) {
+                (_, _, Ok(meta)) if is_link(&meta) => {
+                    return Err(format!(
+                        "目标路径是链接 / Destination is a link: {}",
+                        task.dest.display()
+                    ));
+                }
                 (Some(parent), Some(name), Err(e)) if e.kind() == io::ErrorKind::NotFound => {
                     let resolved = match parents.entry(parent) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -455,6 +461,31 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("source")).unwrap(),
             "original"
+        );
+    }
+
+    #[test]
+    fn resume_does_not_certify_a_replaced_directory_link() {
+        use crate::session::{RunOptions, SavedSession};
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        let mut nodes = scan_source_root(&src).unwrap();
+        nodes[0].ensure_children_loaded(&src);
+        let saved = SavedSession {
+            saved_tasks: std::sync::Arc::new(build_copy_plan(&nodes, root, "zip")),
+            completed_paths: vec!["empty".into()],
+            run_options: Some(RunOptions::capture(&Default::default())),
+            ..Default::default()
+        };
+        link(root, "empty", "other");
+        assert!(saved.verified_completed().is_empty());
+        assert!(
+            OutputGuard::prepare(&src, root, &saved.saved_tasks, &[], &AtomicBool::new(false))
+                .is_err()
         );
     }
 

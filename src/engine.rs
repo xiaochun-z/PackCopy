@@ -105,7 +105,7 @@ pub fn execute_tasks<F>(
         &config.active_exclude_patterns(),
         &cancel,
     ) {
-        Ok(guard) => execute_prepared(tasks, guard, config, cancel, tx, repaint),
+        Ok(guard) => execute_prepared(tasks.iter(), guard, config, cancel, tx, repaint),
         Err(e) => {
             let _ = tx.send(EngineEvent::Log(e));
             let _ = tx.send(EngineEvent::AllFinished {
@@ -118,8 +118,8 @@ pub fn execute_tasks<F>(
     }
 }
 
-pub fn execute_prepared<F>(
-    tasks: &[CopyTask],
+pub fn execute_prepared<'a, F>(
+    tasks: impl ExactSizeIterator<Item = &'a CopyTask> + Clone,
     guard: crate::validation::OutputGuard,
     config: AppConfig,
     cancel: Arc<AtomicBool>,
@@ -138,7 +138,7 @@ pub fn execute_prepared<F>(
     }));
 
     let total_tasks = tasks.len();
-    let total_bytes: u64 = tasks.iter().map(|t| t.estimated_bytes).sum();
+    let total_bytes: u64 = tasks.clone().map(|t| t.estimated_bytes).sum();
 
     let _ = tx.send(EngineEvent::Started {
         total_tasks,
@@ -1518,6 +1518,8 @@ mod tests {
             true,
             build_copy_plan(&nodes, &dst, "zip"),
         );
+        // Old sessions sometimes recorded skipped directories as completed.
+        saved.completed_paths.push("dir".into());
         saved.mark_repairs();
         let tasks = &saved.saved_tasks;
         let (tx, rx) = mpsc::channel();
