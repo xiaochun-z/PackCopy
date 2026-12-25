@@ -2,6 +2,7 @@
 //! acquires its final name, even when the process is killed during a copy.
 use crate::config::{matches_exclude_pattern, AppConfig, ConflictPolicy};
 use crate::engine::{CopyTask, EngineEvent};
+use crate::failure::TaskError;
 use crate::tree::normalize_rel_path;
 use crate::validation::{is_link, OutputGuard};
 use std::fs::{self, File};
@@ -24,7 +25,7 @@ pub struct DirectoryCopy<'a> {
 }
 
 impl DirectoryCopy<'_> {
-    pub fn run(&self) -> Result<String, String> {
+    pub fn run(&self) -> Result<String, TaskError> {
         let mut progress = Progress::default();
         self.walk(Path::new(""), &mut progress)?;
         let lang = self.config.effective_lang();
@@ -47,17 +48,17 @@ impl DirectoryCopy<'_> {
         Ok(summary)
     }
 
-    fn walk(&self, relative: &Path, progress: &mut Progress) -> Result<(), String> {
+    fn walk(&self, relative: &Path, progress: &mut Progress) -> Result<(), TaskError> {
         let src = self.task.source.join(relative);
         let dest = self.task.dest.join(relative);
         self.guard.check_child(self.task, relative)?;
-        fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        let entries = fs::read_dir(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let entries = fs::read_dir(&src).map_err(|e| TaskError::io(&src, e))?;
+        fs::create_dir_all(&dest).map_err(|e| TaskError::io(&dest, e))?;
         for entry in entries {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+            let entry = entry.map_err(|e| TaskError::io(&src, e))?;
             let name = entry.file_name();
             if matches_exclude_pattern(&name.to_string_lossy(), self.excludes) {
                 continue;
@@ -65,9 +66,7 @@ impl DirectoryCopy<'_> {
             let rel = relative.join(&name);
             let source = entry.path();
             let target = dest.join(&name);
-            let meta = entry
-                .metadata()
-                .map_err(|e| format!("{}: {e}", source.display()))?;
+            let meta = entry.metadata().map_err(|e| TaskError::io(&source, e))?;
             if is_link(&meta) {
                 let _ = self.tx.send(EngineEvent::LinkSkipped(source));
                 continue;
@@ -81,26 +80,27 @@ impl DirectoryCopy<'_> {
                     return Err(format!(
                         "Unsafe destination or type mismatch: {}",
                         target.display()
-                    ))
+                    )
+                    .into())
                 }
                 Ok(_) => true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(format!("{}: {e}", target.display())),
+                Err(e) => return Err(TaskError::io(&target, e)),
             };
             if meta.is_dir() {
                 self.walk(&rel, progress)?;
                 continue;
             }
             if !meta.is_file() {
-                return Err(format!("Unsupported file: {}", source.display()));
+                return Err(format!("Unsupported file: {}", source.display()).into());
             }
             let overwrite = self.config.conflict_policy == ConflictPolicy::Overwrite;
             if existing && !overwrite {
                 if self.task.verify_legacy
                     && !same_contents(&source, &target, self.cancel)
-                        .map_err(|e| format!("{}: {e}", target.display()))?
+                        .map_err(|e| TaskError::io(&target, e))?
                 {
-                    return Err(format!("旧版续传文件内容不同，已保留目标，请核对 / Legacy resume mismatch (destination preserved): {}",target.display()));
+                    return Err(format!("旧版续传文件内容不同，已保留目标，请核对 / Legacy resume mismatch (destination preserved): {}",target.display()).into());
                 }
                 progress.existing += 1;
                 continue;
@@ -141,23 +141,38 @@ impl DirectoryCopy<'_> {
                 }
                 !self.cancel.load(Ordering::Relaxed)
             })
-            .map_err(|e| format!("{}: {e}", source.display()))?;
+            .map_err(|e| TaskError::io(&target, e))?;
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            if meta.len() != tmp.metadata().map_err(|e| e.to_string())?.len() {
-                return Err(format!("Source size changed: {}", source.display()));
+            let staged = tmp
+                .symlink_metadata()
+                .map_err(|e| TaskError::io(&target, e))?;
+            if !staged.is_file() || is_link(&staged) || meta.len() != staged.len() {
+                return Err(format!("Source size changed: {}", source.display()).into());
+            }
+            // CopyFileExW closes its own handles and preserves read-only attributes.
+            // Never clear those attributes just to reopen a file for flushing.
+            #[cfg(windows)]
+            if !staged.permissions().readonly() {
+                File::options()
+                    .write(true)
+                    .open(&tmp)
+                    .and_then(|file| crate::output::sync_data(&file))
+                    .map_err(|e| TaskError::io(&target, e))?;
             }
             if verify {
                 crate::engine::verify_copy(&source, &tmp, meta.len(), self.cancel, |fraction| {
                     emit(fraction, true);
-                })
-                .map_err(|e| format!("{}: {e}", source.display()))?;
+                })?;
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled".into());
                 }
             }
             self.guard.check_child(self.task, relative)?;
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
             crate::output::commit(tmp, &target, overwrite)?;
             progress.copied += 1;
         }
@@ -301,5 +316,6 @@ fn stage(
         }
     }
     file.flush()?;
-    file.set_modified(meta.modified()?)
+    file.set_modified(meta.modified()?)?;
+    crate::output::sync_data(&file)
 }

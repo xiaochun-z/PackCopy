@@ -101,6 +101,66 @@ pub fn collision<'a>(tasks: &'a [CopyTask], excludes: &[String]) -> Option<&'a P
 // resume so a pending task cannot alias an already published output.
 pub struct OutputGuard {
     paths: HashMap<PathBuf, PathBuf>,
+    source: Anchor,
+    destination: Anchor,
+}
+
+// A mount can disappear while the same absolute name still resolves on the
+// underlying filesystem. Pin the nearest existing directory without holding
+// a handle open that would prevent a removable drive from being ejected.
+struct Anchor {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl Anchor {
+    fn capture(path: &Path, allow_missing: bool) -> Result<Self, String> {
+        let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+        for dir in absolute.ancestors() {
+            match directory_id(dir) {
+                Ok(id) => {
+                    return Ok(Self {
+                        path: dir.to_owned(),
+                        id,
+                    })
+                }
+                Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        Err(format!("Unavailable destination: {}", path.display()))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match directory_id(&self.path) {
+            Ok(id) if id == self.id => Ok(()),
+            Ok(_) => Err(format!("Directory changed: {}", self.path.display())),
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.metadata()?;
+    if !meta.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let info = file_info(path)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok((
+        info.dwVolumeSerialNumber as u64,
+        (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
+    ))
 }
 
 fn real(path: &Path) -> Result<PathBuf, String> {
@@ -115,6 +175,8 @@ impl OutputGuard {
         excludes: &[String],
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
+        let source_anchor = Anchor::capture(source, false)?;
+        let destination = Anchor::capture(dest, true)?;
         let source = real(source)?;
         let root = real(dest)?;
         let mut paths = HashMap::new();
@@ -176,10 +238,22 @@ impl OutputGuard {
                 }
             }
         }
-        Ok(Self { paths })
+        let guard = Self {
+            paths,
+            source: source_anchor,
+            destination,
+        };
+        guard.check_roots()?;
+        Ok(guard)
+    }
+
+    pub fn check_roots(&self) -> Result<(), String> {
+        self.source.check()?;
+        self.destination.check()
     }
 
     pub fn check_path(&self, task: &CopyTask) -> Result<(), String> {
+        self.check_roots()?;
         if self.paths.get(&task.dest) != Some(&real(&task.dest)?) {
             return Err(format!("Output path changed: {}", task.dest.display()));
         }
@@ -189,6 +263,7 @@ impl OutputGuard {
     // Directory descendants must remain under their original physical root.
     // Do not enumerate the destination or reject unrelated links.
     pub fn check_child(&self, task: &CopyTask, relative: &Path) -> Result<(), String> {
+        self.check_roots()?;
         let base = self.paths.get(&task.dest).ok_or("Unplanned destination")?;
         let path = task.dest.join(relative);
         if real(&path)? != base.join(key(relative)) {
@@ -214,12 +289,21 @@ pub fn is_link(meta: &std::fs::Metadata) -> bool {
 
 #[cfg(windows)]
 pub fn shared_file(path: &Path) -> io::Result<bool> {
+    Ok(file_info(path)?.nNumberOfLinks > 1)
+}
+
+#[cfg(windows)]
+fn file_info(
+    path: &Path,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES,
     };
     let file = std::fs::File::options()
         .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: the file owns the handle throughout the call, and Windows
@@ -228,7 +312,7 @@ pub fn shared_file(path: &Path) -> io::Result<bool> {
         if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(info.assume_init().nNumberOfLinks > 1)
+        Ok(info.assume_init())
     }
 }
 

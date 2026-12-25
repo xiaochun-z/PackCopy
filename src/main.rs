@@ -4,6 +4,7 @@ mod app;
 mod config;
 mod directory;
 mod engine;
+mod failure;
 mod i18n;
 mod output;
 mod power;

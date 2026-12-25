@@ -1,9 +1,25 @@
+use crate::failure::TaskError;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use tempfile::{Builder, TempPath};
 
-pub fn create(dest: &Path) -> Result<(File, TempPath), String> {
+#[cfg(test)]
+thread_local! {
+    pub static NEXT_SYNC_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+// A successful buffered write can still fail on writeback. Check before
+// committing the staging file, while the previous output is still intact.
+pub fn sync_data(file: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = NEXT_SYNC_ERROR.take() {
+        return Err(kind.into());
+    }
+    file.sync_data()
+}
+
+pub fn create(dest: &Path) -> Result<(File, TempPath), TaskError> {
     let mut builder = Builder::new();
     #[cfg(unix)]
     {
@@ -13,18 +29,18 @@ pub fn create(dest: &Path) -> Result<(File, TempPath), String> {
     staged(&mut builder, dest)
 }
 
-fn staged(builder: &mut Builder<'_, '_>, dest: &Path) -> Result<(File, TempPath), String> {
+fn staged(builder: &mut Builder<'_, '_>, dest: &Path) -> Result<(File, TempPath), TaskError> {
     builder
         .prefix(".packcopy-")
         .suffix(".tmp")
         .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
         .map(|f| f.into_parts())
-        .map_err(|e| format!("{}: {e}", dest.display()))
+        .map_err(|e| TaskError::io(dest, e))
 }
 
 // A failed commit must leave the previous destination intact. TempPath cleans
 // up only the unique staging file owned by this operation.
-pub fn commit(tmp: TempPath, dest: &Path, overwrite: bool) -> Result<(), String> {
+pub fn commit(tmp: TempPath, dest: &Path, overwrite: bool) -> Result<(), TaskError> {
     let result = if overwrite {
         tmp.persist(dest)
     } else {
@@ -33,12 +49,11 @@ pub fn commit(tmp: TempPath, dest: &Path, overwrite: bool) -> Result<(), String>
     #[cfg(windows)]
     if let Err(err) = result {
         if overwrite && err.error.kind() == std::io::ErrorKind::PermissionDenied {
-            return replace_readonly(err.path, dest)
-                .map_err(|e| format!("{}: {e}", dest.display()));
+            return replace_readonly(err.path, dest).map_err(|e| TaskError::io(dest, e));
         }
-        return Err(format!("{}: {}", dest.display(), err.error));
+        return Err(TaskError::io(dest, err.error));
     }
-    result.map_err(|e| format!("{}: {}", dest.display(), e.error))
+    result.map_err(|e| TaskError::io(dest, e.error))
 }
 
 // Windows won't replace a read-only destination. Only retry for a regular
@@ -68,12 +83,12 @@ fn replace_readonly(tmp: TempPath, dest: &Path) -> std::io::Result<()> {
 }
 
 pub fn save_json(dest: &Path, json: &str) -> Result<(), String> {
-    let (mut file, tmp) = staged(&mut Builder::new(), dest)?;
+    let (mut file, tmp) = staged(&mut Builder::new(), dest).map_err(|e| e.message)?;
     file.write_all(json.as_bytes())
         .and_then(|_| file.sync_all())
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
+        .map_err(|e| TaskError::io(dest, e).message)?;
     drop(file);
-    commit(tmp, dest, true)
+    commit(tmp, dest, true).map_err(|e| e.message)
 }
 
 #[cfg(test)]

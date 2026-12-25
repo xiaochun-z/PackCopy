@@ -1,4 +1,5 @@
 use crate::config::{matches_exclude_pattern, AppConfig, ConflictPolicy};
+use crate::failure::{StopReason, TaskError};
 use crate::i18n::Lang;
 use crate::power::SleepInhibitor;
 use crate::tree::format_bytes;
@@ -81,6 +82,7 @@ pub enum EngineEvent {
         skipped: usize,
         failed: usize,
         cancelled: bool,
+        stopped: Option<StopReason>,
     },
     LinkSkipped(PathBuf),
     Log(String),
@@ -113,6 +115,7 @@ pub fn execute_tasks<F>(
                 skipped: 0,
                 failed: 1,
                 cancelled: false,
+                stopped: None,
             });
         }
     }
@@ -150,6 +153,7 @@ pub fn execute_prepared<'a, F>(
     let mut skipped = 0usize;
     let mut failed = 0usize;
     let mut cancelled = false;
+    let mut stopped = None;
     let excludes = config.active_exclude_patterns();
 
     let repair_config = AppConfig {
@@ -212,22 +216,26 @@ pub fn execute_prepared<'a, F>(
             continue;
         }
 
-        let destination = guard.check_path(task).and_then(|_| {
-            if !matches!(task.kind, TaskKind::CopyFile | TaskKind::Compress) {
-                return Ok(false);
-            }
-            match task.dest.symlink_metadata() {
-                Ok(m) if m.is_file() && !crate::validation::is_link(&m) => {
-                    Ok(config.conflict_policy == ConflictPolicy::Skip)
+        let destination = guard
+            .check_path(task)
+            .map_err(TaskError::from)
+            .and_then(|_| {
+                if !matches!(task.kind, TaskKind::CopyFile | TaskKind::Compress) {
+                    return Ok(false);
                 }
-                Ok(_) => Err(match lang {
-                    Lang::Zh => format!("目标已存在且不是普通文件：{}", task.dest.display()),
-                    Lang::En => format!("Expected a regular file at {}", task.dest.display()),
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(format!("{}: {e}", task.dest.display())),
-            }
-        });
+                match task.dest.symlink_metadata() {
+                    Ok(m) if m.is_file() && !crate::validation::is_link(&m) => {
+                        Ok(config.conflict_policy == ConflictPolicy::Skip)
+                    }
+                    Ok(_) => Err(match lang {
+                        Lang::Zh => format!("目标已存在且不是普通文件：{}", task.dest.display()),
+                        Lang::En => format!("Expected a regular file at {}", task.dest.display()),
+                    }
+                    .into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(TaskError::io(&task.dest, e)),
+                }
+            });
         if matches!(destination, Ok(true)) {
             skipped += 1;
             let msg = match lang {
@@ -283,13 +291,19 @@ pub fn execute_prepared<'a, F>(
             }
             Err(err) => {
                 failed += 1;
-                let msg = format!("失败 [{}]: {}", task.rel_display, err);
+                stopped = err
+                    .stop
+                    .or_else(|| guard.check_roots().err().map(|_| StopReason::Offline));
+                let msg = format!("失败 [{}]: {}", task.rel_display, err.message);
                 let _ = tx.send(EngineEvent::TaskFinished {
                     dest: task.dest.clone(),
                     status: TaskResultStatus::Failed,
                     source_rel: task.source_rel.clone(),
                 });
                 let _ = tx.send(EngineEvent::Log(msg));
+                if stopped.is_some() {
+                    break;
+                }
             }
         }
         repaint();
@@ -300,19 +314,21 @@ pub fn execute_prepared<'a, F>(
         skipped,
         failed,
         cancelled,
+        stopped,
     });
     repaint();
 }
 
-fn execute_create_dir(task: &CopyTask) -> Result<String, String> {
-    fs::create_dir_all(&task.dest).map_err(|e| format!("创建目录失败: {e}"))?;
+fn execute_create_dir(task: &CopyTask) -> Result<String, TaskError> {
+    check_source_type(&task.source, true)?;
+    fs::create_dir_all(&task.dest).map_err(|e| TaskError::io(&task.dest, e))?;
     Ok(format!("已创建空目录: {}", task.rel_display))
 }
 
-fn check_source_type(path: &Path, directory: bool) -> Result<(), String> {
+fn check_source_type(path: &Path, directory: bool) -> Result<(), TaskError> {
     let meta = path
         .symlink_metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| TaskError::io(path, e))?;
     let expected = if directory {
         meta.is_dir()
     } else {
@@ -322,7 +338,8 @@ fn check_source_type(path: &Path, directory: bool) -> Result<(), String> {
         return Err(format!(
             "源类型不支持或已变化 / Unsupported or changed source: {}",
             path.display()
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -333,15 +350,10 @@ fn checked_read(
     buf: &mut [u8],
     remaining: &mut u64,
     path: &Path,
-) -> Result<usize, String> {
-    let n = src
-        .read(buf)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+) -> Result<usize, TaskError> {
+    let n = src.read(buf).map_err(|e| TaskError::io(path, e))?;
     if n as u64 > *remaining || (n == 0 && *remaining != 0) {
-        return Err(format!(
-            "源文件大小已变化 / Source size changed: {}",
-            path.display()
-        ));
+        return Err(format!("源文件大小已变化 / Source size changed: {}", path.display()).into());
     }
     *remaining -= n as u64;
     Ok(n)
@@ -355,15 +367,15 @@ pub(crate) fn verify_copy(
     size: u64,
     cancel: &AtomicBool,
     mut report: impl FnMut(f32),
-) -> Result<(), String> {
+) -> Result<(), TaskError> {
     report(0.0);
     let mut buf = vec![0; size.clamp(1, 1024 * 1024) as usize];
-    let mut digest = |path: &Path, phase: f32| -> Result<blake3::Hash, String> {
+    let mut digest = |path: &Path, phase: f32| -> Result<blake3::Hash, TaskError> {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
         check_source_type(path, false)?;
-        let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file = File::open(path).map_err(|e| TaskError::io(path, e))?;
         let mut hasher = blake3::Hasher::new();
         let mut remaining = size;
         loop {
@@ -379,10 +391,7 @@ pub(crate) fn verify_copy(
         }
     };
     if digest(source, 0.0)? != digest(staged, 1.0)? {
-        return Err(format!(
-            "BLAKE3 校验失败 / Checksum mismatch: {}",
-            source.display()
-        ));
+        return Err(format!("BLAKE3 校验失败 / Checksum mismatch: {}", source.display()).into());
     }
     Ok(())
 }
@@ -394,20 +403,20 @@ fn execute_copy_file<F>(
     tx: &Sender<EngineEvent>,
     repaint: &Arc<F>,
     guard: &crate::validation::OutputGuard,
-) -> Result<String, String>
+) -> Result<String, TaskError>
 where
     F: Fn() + Send + Sync + 'static,
 {
     if let Some(parent) = task.dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| TaskError::io(parent, e))?;
     }
 
     check_source_type(&task.source, false)?;
-    let mut src_file = File::open(&task.source).map_err(|e| format!("打开源文件失败: {e}"))?;
+    let mut src_file = File::open(&task.source).map_err(|e| TaskError::io(&task.source, e))?;
     let total_size = src_file
         .metadata()
         .map(|m| m.len())
-        .map_err(|e| format!("{}: {e}", task.source.display()))?;
+        .map_err(|e| TaskError::io(&task.source, e))?;
     let (mut dst_file, tmp_path) = crate::output::create(&task.dest)?;
 
     // Keep the sequential 4 MiB cap. Even an empty file needs a real EOF probe.
@@ -419,7 +428,7 @@ where
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(dst_file);
-            return Err("已取消".to_string());
+            return Err("已取消".into());
         }
 
         let n = checked_read(&mut src_file, &mut buf, &mut remaining, &task.source)?;
@@ -428,7 +437,7 @@ where
         }
         dst_file
             .write_all(&buf[..n])
-            .map_err(|e| format!("写入目标文件失败: {e}"))?;
+            .map_err(|e| TaskError::io(&task.dest, e))?;
         let copied = total_size - remaining;
 
         if last_emit.elapsed() >= Duration::from_millis(60) {
@@ -459,7 +468,7 @@ where
         }
     }
 
-    dst_file.flush().map_err(|e| format!("刷新写入失败: {e}"))?;
+    crate::output::sync_data(&dst_file).map_err(|e| TaskError::io(&task.dest, e))?;
     drop(dst_file);
     drop(src_file);
 
@@ -529,7 +538,7 @@ fn execute_compress<F>(
     tx: &Sender<EngineEvent>,
     repaint: &Arc<F>,
     guard: &crate::validation::OutputGuard,
-) -> Result<String, String>
+) -> Result<String, TaskError>
 where
     F: Fn() + Send + Sync + 'static,
 {
@@ -546,14 +555,14 @@ where
     config.validate_7z_args()?;
 
     if let Some(parent) = task.dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| TaskError::io(parent, e))?;
     }
 
     // 7z needs a non-existent output path, otherwise it tries to update an archive.
     let staging = tempfile::Builder::new()
         .prefix(".packcopy-")
         .tempdir_in(task.dest.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| TaskError::io(&task.dest, e))?;
     let tmp_archive = tempfile::TempPath::try_from_path(staging.path().join("archive.7z"))
         .map_err(|e| e.to_string())?;
 
@@ -655,7 +664,7 @@ where
             let _ = child.wait();
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
-            return Err("已取消".to_string());
+            return Err("已取消".into());
         }
 
         match child.try_wait() {
@@ -666,7 +675,7 @@ where
                 let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err(format!("等待 7z 进程出错: {e}"));
+                return Err(format!("等待 7z 进程出错: {e}").into());
             }
         }
     };
@@ -689,20 +698,30 @@ where
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" | ");
-        return Err(if detail.is_empty() {
+        let message = if detail.is_empty() {
             format!("7z 退出码 {:?} ({code_desc})", exit_status.code())
         } else {
             format!("7z 退出码 {:?} ({code_desc}): {detail}", exit_status.code())
+        };
+        // 7z does not expose a portable OS error for a full destination.
+        return Err(TaskError {
+            message,
+            stop: (exit_status.code() == Some(2)).then_some(StopReason::Archive),
         });
     }
 
     let archive = tmp_archive
         .symlink_metadata()
-        .map_err(|e| format!("7z: {e}"))?;
+        .map_err(|e| TaskError::io(&task.dest, e))?;
     if !archive.is_file() || crate::validation::is_link(&archive) || archive.len() == 0 {
         return Err("7z 未生成有效文件 / Missing or empty 7z output".into());
     }
     let compressed_size = archive.len();
+    File::options()
+        .write(true)
+        .open(&tmp_archive)
+        .and_then(|f| crate::output::sync_data(&f))
+        .map_err(|e| TaskError::io(&task.dest, e))?;
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
     }
@@ -742,14 +761,14 @@ fn execute_compress_zip<F>(
     tx: &Sender<EngineEvent>,
     repaint: &Arc<F>,
     guard: &crate::validation::OutputGuard,
-) -> Result<String, String>
+) -> Result<String, TaskError>
 where
     F: Fn() + Send + Sync + 'static,
 {
     let dest_path = task.dest.clone();
 
     if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| TaskError::io(parent, e))?;
     }
 
     let level = config.compression_level.min(9);
@@ -780,13 +799,13 @@ where
         )?;
     } else {
         let size = fs::metadata(&task.source)
-            .map_err(|e| format!("{}: {e}", task.source.display()))?
+            .map_err(|e| TaskError::io(&task.source, e))?
             .len();
         files_to_pack.push((task.source.clone(), Some(size)));
     }
 
     if cancel.load(Ordering::Relaxed) {
-        return Err("已取消".to_string());
+        return Err("已取消".into());
     }
 
     let total_bytes = files_to_pack
@@ -810,7 +829,7 @@ where
     for (abs_path, file_size) in files_to_pack {
         if cancel.load(Ordering::Relaxed) {
             drop(zip);
-            return Err("已取消".to_string());
+            return Err("已取消".into());
         }
 
         check_source_type(&abs_path, file_size.is_none())?;
@@ -824,34 +843,33 @@ where
         let rel_zip_name = rel_zip_name.as_str();
         #[cfg(unix)]
         if rel_zip_name.contains('\\') {
-            return Err(format!("Ambiguous ZIP name: {rel_zip_name}"));
+            return Err(format!("Ambiguous ZIP name: {rel_zip_name}").into());
         }
         let Some(file_size) = file_size else {
             zip.add_directory(format!("{rel_zip_name}/"), options)
-                .map_err(|e| format!("写入 ZIP 目录项失败: {e}"))?;
+                .map_err(|e| TaskError::zip(&dest_path, e))?;
             continue;
         };
 
         // ZipWriter handles archive offsets separately from individual ZIP64 files.
         let entry_options = options.large_file(needs_zip64(file_size, level != 0));
         zip.start_file(rel_zip_name, entry_options)
-            .map_err(|e| format!("创建 ZIP 文件项失败 ({rel_zip_name}): {e}"))?;
+            .map_err(|e| TaskError::zip(&dest_path, e))?;
 
-        let mut src =
-            File::open(&abs_path).map_err(|e| format!("读取源文件失败 ({rel_zip_name}): {e}"))?;
+        let mut src = File::open(&abs_path).map_err(|e| TaskError::io(&abs_path, e))?;
         let mut remaining = file_size;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 drop(src);
                 drop(zip);
-                return Err("已取消".to_string());
+                return Err("已取消".into());
             }
             let n = checked_read(&mut src, &mut buf, &mut remaining, &abs_path)?;
             if n == 0 {
                 break;
             }
             zip.write_all(&buf[..n])
-                .map_err(|e| format!("写入 ZIP 数据失败: {e}"))?;
+                .map_err(|e| TaskError::io(&dest_path, e))?;
             processed_bytes += n as u64;
 
             if last_emit.elapsed() >= Duration::from_millis(80) {
@@ -877,16 +895,13 @@ where
         }
     }
 
-    let mut out_file = zip
-        .finish()
-        .map_err(|e| format!("完成 ZIP 归档失败: {e}"))?;
-    out_file
-        .flush()
-        .map_err(|e| format!("刷新 ZIP 写入失败: {e}"))?;
+    let mut out_file = zip.finish().map_err(|e| TaskError::zip(&dest_path, e))?;
+    out_file.flush().map_err(|e| TaskError::io(&dest_path, e))?;
+    crate::output::sync_data(out_file.get_ref()).map_err(|e| TaskError::io(&dest_path, e))?;
     drop(out_file);
 
     let compressed_size = fs::metadata(&tmp_archive)
-        .map_err(|e| format!("ZIP: {e}"))?
+        .map_err(|e| TaskError::io(&dest_path, e))?
         .len();
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
@@ -922,16 +937,16 @@ fn collect_zip_entries(
     cancel: &Arc<AtomicBool>,
     out: &mut Vec<(PathBuf, Option<u64>)>,
     skipped_link: &dyn Fn(PathBuf),
-) -> Result<(), String> {
+) -> Result<(), TaskError> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消".into());
     }
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+    for entry in fs::read_dir(dir).map_err(|e| TaskError::io(dir, e))? {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消".into());
         }
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let entry = entry.map_err(|e| TaskError::io(dir, e))?;
         if excludes.is_empty()
             || !matches_exclude_pattern(&entry.file_name().to_string_lossy(), excludes)
         {
@@ -945,9 +960,7 @@ fn collect_zip_entries(
             return Err("已取消".into());
         }
         let path = entry.path();
-        let meta = entry
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = entry.metadata().map_err(|e| TaskError::io(&path, e))?;
         if crate::validation::is_link(&meta) {
             skipped_link(path);
             continue;
@@ -957,7 +970,7 @@ fn collect_zip_entries(
         } else if meta.is_file() {
             out.push((path, Some(meta.len())));
         } else {
-            return Err(format!("Unsupported file: {}", path.display()));
+            return Err(format!("Unsupported file: {}", path.display()).into());
         }
     }
     if out.len() == before {
@@ -1005,6 +1018,151 @@ mod tests {
     use super::*;
     use crate::tree::{build_copy_plan, scan_source_root};
     use std::sync::mpsc;
+
+    #[test]
+    fn delayed_write_failure_preserves_existing_output_and_stops_only_for_volume_errors() {
+        use std::io::ErrorKind;
+        for (kind, reason) in [
+            (ErrorKind::StorageFull, Some(StopReason::Full)),
+            (ErrorKind::QuotaExceeded, Some(StopReason::Full)),
+            (ErrorKind::ReadOnlyFilesystem, Some(StopReason::ReadOnly)),
+            (ErrorKind::PermissionDenied, None),
+        ] {
+            for mode in [TaskKind::CopyFile, TaskKind::CopyDir, TaskKind::Compress] {
+                let root = tempfile::tempdir().unwrap();
+                let src = root.path().join("src");
+                let dst = root.path().join("out");
+                fs::create_dir(&src).unwrap();
+                fs::create_dir(&dst).unwrap();
+                let directory = mode == TaskKind::CopyDir;
+                if directory {
+                    fs::create_dir(src.join("a")).unwrap();
+                    fs::create_dir(dst.join("a")).unwrap();
+                }
+                fs::write(
+                    src.join(if directory { "a/data" } else { "a" }),
+                    "replacement",
+                )
+                .unwrap();
+                fs::write(src.join("b"), "later").unwrap();
+                let mut nodes = scan_source_root(&src).unwrap();
+                nodes[0].set_compress_only(mode == TaskKind::Compress);
+                let tasks = build_copy_plan(&nodes, &dst, "zip");
+                let target = if directory {
+                    dst.join("a/data")
+                } else {
+                    tasks[0].dest.clone()
+                };
+                fs::write(&target, "previous").unwrap();
+                let config = AppConfig {
+                    conflict_policy: ConflictPolicy::Overwrite,
+                    ..Default::default()
+                };
+                let (tx, rx) = mpsc::channel();
+                crate::output::NEXT_SYNC_ERROR.set(Some(kind));
+                execute_tasks(
+                    &tasks,
+                    (&src, &dst, &tasks),
+                    config,
+                    Arc::new(AtomicBool::new(false)),
+                    tx,
+                    || {},
+                );
+                assert!(matches!(rx.iter().last(), Some(EngineEvent::AllFinished {
+                    failed: 1, stopped, cancelled: false, ..
+                }) if stopped == reason));
+                assert_eq!(fs::read(&target).unwrap(), b"previous");
+                if directory {
+                    assert_eq!(fs::read_dir(dst.join("a")).unwrap().count(), 1);
+                }
+                assert_eq!(dst.join("b").exists(), reason.is_none());
+                assert_eq!(
+                    fs::read_dir(&dst).unwrap().count(),
+                    1 + usize::from(reason.is_none())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unplugged_or_replaced_root_stops_before_creating_any_output() {
+        for replace in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let src = root.path().join("src");
+            let dst = root.path().join("out");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            fs::write(src.join("a"), "first").unwrap();
+            fs::write(src.join("b"), "second").unwrap();
+            let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let guard =
+                crate::validation::OutputGuard::prepare(&src, &dst, &tasks, &[], &cancel).unwrap();
+            fs::rename(&dst, root.path().join("detached")).unwrap();
+            if replace {
+                fs::create_dir(&dst).unwrap();
+            }
+            let (tx, rx) = mpsc::channel();
+            execute_prepared(tasks.iter(), guard, AppConfig::default(), cancel, tx, || {});
+            assert!(matches!(
+                rx.iter().last(),
+                Some(EngineEvent::AllFinished {
+                    succeeded: 0,
+                    failed: 1,
+                    stopped: Some(StopReason::Offline),
+                    ..
+                })
+            ));
+            assert_eq!(dst.exists(), replace);
+            assert!(!dst.join("a").exists() && !dst.join("b").exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_destination_preserves_old_data_and_allows_next_task() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("out");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("a"), "replacement").unwrap();
+        fs::write(src.join("b"), "next").unwrap();
+        fs::write(dst.join("a"), "original").unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(dst.join("a"))
+            .unwrap();
+        let tasks = build_copy_plan(&scan_source_root(&src).unwrap(), &dst, "zip");
+        let config = AppConfig {
+            conflict_policy: ConflictPolicy::Overwrite,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        drop(lock);
+        assert!(matches!(
+            rx.iter().last(),
+            Some(EngineEvent::AllFinished {
+                succeeded: 1,
+                failed: 1,
+                stopped: None,
+                ..
+            })
+        ));
+        assert_eq!(fs::read(dst.join("a")).unwrap(), b"original");
+        assert_eq!(fs::read(dst.join("b")).unwrap(), b"next");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+    }
 
     #[test]
     fn test_extract_percent() {
@@ -1491,7 +1649,7 @@ mod tests {
             &cancel,
             |_| cancel.store(true, Ordering::Relaxed),
         );
-        assert_eq!(result.unwrap_err(), "Cancelled");
+        assert_eq!(result.unwrap_err().message, "Cancelled");
     }
 
     #[test]
@@ -1530,12 +1688,12 @@ mod tests {
             let error =
                 execute_copy_file(&tasks[0], &config, &cancel, &tx, &repaint, &guard).unwrap_err();
             assert!(
-                error.contains(if interrupt {
+                error.message.contains(if interrupt {
                     "Cancelled"
                 } else {
                     "Checksum mismatch"
                 }),
-                "{error}"
+                "{error:?}"
             );
             assert_eq!(fs::read(dst.join("file")).unwrap(), b"previous");
             assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
@@ -1612,7 +1770,7 @@ mod tests {
             let repaint = Arc::new(move || fs::write(&input, replacement).unwrap());
             let err = execute_compress_zip(&tasks[0], &config, &cancel, &tx, &repaint, &guard)
                 .unwrap_err();
-            assert!(err.contains("Source size changed"), "{err}");
+            assert!(err.message.contains("Source size changed"), "{err:?}");
             assert_eq!(fs::read(dst.join("A.zip")).unwrap(), b"previous");
             assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
         }

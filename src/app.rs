@@ -461,11 +461,34 @@ impl PackCopyApp {
         self.launch_tasks(ctx, remaining_tasks, resume_config, Some(completed));
     }
 
-    fn begin_run(&mut self, config: &AppConfig, is_resume: bool) {
-        if !is_resume {
-            self.completed_rel_paths.clear();
-        }
-        self.run_options = Some(RunOptions::capture(config));
+    fn begin_run(
+        &mut self,
+        config: &AppConfig,
+        plan: Arc<Vec<CopyTask>>,
+        completed: HashSet<String>,
+        save: impl FnOnce(&SavedSession) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // An unwritable session directory must not silently cost the user the
+        // previous resume plan. Publish the snapshot before starting any writes.
+        self.finish_checkpoint();
+        let mut session = SavedSession::capture_from_tree(
+            self.source_path.trim(),
+            self.dest_path.trim(),
+            &self.source_tree,
+            &completed,
+            true,
+            plan.clone(),
+        );
+        session.run_options = Some(RunOptions::capture(config));
+        save(&session)?;
+        self.run_options = session.run_options;
+        self.completed_rel_paths = completed;
+        self.active_tasks_snapshot = plan;
+        self.resumable_session = None;
+        self.progress_dirty = false;
+        self.save_error = None;
+        self.checkpoint_at = Instant::now();
+        Ok(())
     }
 
     fn launch_tasks(
@@ -585,20 +608,28 @@ impl PackCopyApp {
                 return;
             }
         };
-        self.skipped_links = 0;
         let is_resume = resume_completed.is_some();
-        if let Some(completed) = resume_completed {
-            self.completed_rel_paths = completed;
+        if let Err(err) = self.begin_run(
+            &config,
+            tasks.snapshot.clone(),
+            resume_completed.unwrap_or_default(),
+            SavedSession::save,
+        ) {
+            self.is_running = false;
+            self.save_error = Some(err);
+            self.current_task_label = match lang {
+                Lang::Zh => "未能保存任务计划，未开始写入。请检查空间和权限后重试。",
+                Lang::En => "Could not save the plan. No copying started. Check space and permissions, then retry.",
+            }.into();
+            self.status_banner = Some((self.current_task_label.clone(), true));
+            return;
         }
-        self.begin_run(&config, is_resume);
-        self.resumable_session = None;
+        self.skipped_links = 0;
         self.failed_rel_paths.clear();
         self.current_source_rel = None;
         self.current_sub_rel = None;
         self.in_run_done_subdirs.clear();
-        self.active_tasks_snapshot = tasks.snapshot.clone();
         self.is_running = true;
-        self.save_current_session(true);
         self.run_started_at = Some(Instant::now());
         self.last_elapsed_secs = 0;
         self.cancel_flag.store(false, Ordering::Relaxed);
@@ -831,9 +862,10 @@ impl PackCopyApp {
                         skipped,
                         failed,
                         cancelled,
+                        stopped,
                     } => {
                         finished_info = Some((cancelled, failed));
-                        self.current_item_fraction = if cancelled {
+                        self.current_item_fraction = if cancelled || stopped.is_some() {
                             self.current_item_fraction
                         } else {
                             1.0
@@ -852,6 +884,19 @@ impl PackCopyApp {
                                 "Finished: {succeeded} succeeded, {skipped} skipped, {failed} failed"
                             ),
                         };
+                        if let Some(reason) = stopped {
+                            let remaining = self.total_tasks.saturating_sub(self.completed_tasks);
+                            summary = match lang {
+                                Lang::Zh => format!(
+                                    "任务已停止，失败 {failed}，未执行 {remaining}。{}",
+                                    reason.hint(lang)
+                                ),
+                                Lang::En => format!(
+                                    "Stopped. {failed} failed, {remaining} pending. {}",
+                                    reason.hint(lang)
+                                ),
+                            };
+                        }
                         if self.skipped_links > 0 {
                             summary.push_str(&match lang {
                                 Lang::Zh => format!(" · 跳过链接 {}", self.skipped_links),
@@ -861,7 +906,7 @@ impl PackCopyApp {
                         self.current_task_label = summary.clone();
                         self.logs.push(format!("=== {summary} ==="));
                         self.status_banner = Some((summary, failed > 0));
-                        need_refresh_dest = true;
+                        need_refresh_dest = stopped.is_none();
                         break;
                     }
                     EngineEvent::LinkSkipped(path) => {
@@ -2866,10 +2911,33 @@ mod tests {
         let mut app = PackCopyApp::new();
         let config = app.config.clone();
         app.completed_rel_paths.insert("a".into());
-        app.begin_run(&config, true);
+        app.begin_run(&config, Arc::default(), HashSet::from(["a".into()]), |_| {
+            Ok(())
+        })
+        .unwrap();
         assert!(app.completed_rel_paths.contains("a"));
-        app.begin_run(&config, false);
+        app.begin_run(&config, Arc::default(), HashSet::new(), |_| Ok(()))
+            .unwrap();
         assert!(app.completed_rel_paths.is_empty());
+    }
+
+    #[test]
+    fn failed_initial_save_keeps_previous_run() {
+        let mut app = PackCopyApp::new();
+        let config = app.config.clone();
+        app.resumable_session = Some(SavedSession {
+            source_path: "old".into(),
+            ..Default::default()
+        });
+        app.completed_rel_paths.insert("old-file".into());
+        let old = app.active_tasks_snapshot.clone();
+        let result = app.begin_run(&config, Arc::default(), HashSet::new(), |_| {
+            Err("disk full".into())
+        });
+        assert!(result.is_err());
+        assert!(Arc::ptr_eq(&old, &app.active_tasks_snapshot));
+        assert_eq!(app.resumable_session.unwrap().source_path, "old");
+        assert!(app.completed_rel_paths.contains("old-file"));
     }
 
     #[test]

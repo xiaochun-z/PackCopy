@@ -18,6 +18,9 @@ A lightweight, cross-platform **native desktop GUI** file copy tool written in R
   - Executes tasks sequentially (no competing disk IO) with OS sleep inhibition (`SetThreadExecutionState` on Windows, `caffeinate` on macOS, `systemd-inhibit` on Linux).
   - PackCopy walks plain directories once and stages each file beside its destination. Windows uses the native `CopyFileExW` API and Unix uses buffered I/O. No recursive destination scan or whole-directory copy subprocess is needed.
   - Each file or archive is published only after its copy finishes. Cancel leaves existing outputs intact. Resume starts the interrupted file from the beginning. A killed process can leave an orphan `.packcopy-*.tmp` file, which is never mistaken for a completed output.
+  - PackCopy saves the initial resume plan before starting writes. If that save fails, check available space and permissions in the configuration directory. A locked file or individual access error fails its task and later tasks can continue. Disk-full, quota, read-only filesystem, device failures and fatal 7z exit code 2 stop the queue for manual resume.
+  - During a run, PackCopy checks the source directory and the nearest existing destination ancestor by filesystem identity. After a disconnect, verify both drives and paths before resuming. A new run cannot identify a previously disconnected drive by its path alone.
+  - Staged output is synced before publication to surface delayed write errors. Windows native directory copies retain read-only attributes and skip the extra flush when the staged file is read-only. Syncing can slow small-file workloads and cannot guarantee recovery from sudden removal or power loss.
   - Single-file copies and built-in ZIP compression check the number of bytes read against the source size recorded at open or ZIP scan time. A mismatch fails the task and preserves the previous output.
   - **Optional BLAKE3 verification** (Settings → Verify copied files with BLAKE3, off by default) re-reads the source and staged copy sequentially before publishing each newly copied file, including files inside directories. A mismatch, read error or cancellation leaves the previous target intact. Completed files in the same directory stay in place. Resume retains the saved setting.
   - Verification adds two file reads. It covers file contents only and excludes skipped files and archive creation. Reads can come from the OS cache. Keep the source stable during migration, since verification compares the bytes read and cannot prevent later edits.
@@ -54,6 +57,7 @@ packcopy/
 │   ├── tree.rs        # FileNode tree model, 1-level lazy scanning, selection/compression toggles, CopyTask plan builder
 │   ├── engine.rs      # Background worker: sequential task runner, 7z (-bsp1/-bse2), pure-Rust ZIP64, robocopy/rsync, cancellation
 │   ├── directory.rs   # Incremental directory traversal, staged copies, legacy resume verification
+│   ├── failure.rs     # Classify per-item errors and storage failures that stop the queue
 │   ├── output.rs      # Unique staging files and safe publication of outputs and JSON snapshots
 │   ├── validation.rs  # Destination path and task collision checks
 │   ├── config.rs      # AppConfig persistence (atomic JSON), 7z auto-detection, wildcard exclude pattern matcher
