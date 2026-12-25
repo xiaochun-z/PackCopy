@@ -11,6 +11,7 @@ A lightweight, cross-platform **native desktop GUI** file copy tool written in R
 - **Beyond Compare-Style Synchronized Dual Panes**:
   - Left pane (source) and right pane (destination preview) share a single synchronized vertical scroll area with 1:1 row alignment and full-row hover highlight.
   - Lazy on-demand directory loading (instant even when opening an entire drive root like `D:\`).
+  - Both panes render the visible rows together and only probe preview paths as they come into view. Scrolling does not change the selection or limit the copy plan.
   - Folders marked for compression automatically collapse and lock expansion, mapping 1:1 to a single `.7z` / `.zip` archive on the right.
   - One-click **toggle** button & right-click context menu on any folder to compress all direct subfolders individually (e.g., `backup/2025-11-05.7z`, `backup/2025-11-10.7z`, ...).
 - **SMR-Friendly Sequential Execution & Safety**:

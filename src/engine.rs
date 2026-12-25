@@ -410,8 +410,8 @@ where
         .map_err(|e| format!("{}: {e}", task.source.display()))?;
     let (mut dst_file, tmp_path) = crate::output::create(&task.dest)?;
 
-    // 4 MiB sequential buffer — friendly for SMR / HDD throughput
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    // Keep the sequential 4 MiB cap. Even an empty file needs a real EOF probe.
+    let mut buf = vec![0u8; total_size.clamp(1, 4 * 1024 * 1024) as usize];
     let mut remaining = total_size;
     let start = Instant::now();
     let mut last_emit = Instant::now();
@@ -1699,6 +1699,49 @@ mod tests {
         for _ in 0..32 {
             out.read_exact(&mut copied).unwrap();
             assert!(copied == block);
+        }
+    }
+
+    #[test]
+    fn expanded_small_files_include_empty_and_single_byte_payloads() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        fs::create_dir_all(src.join("folder")).unwrap();
+        let sizes = [0, 1, 17, 4097];
+        for size in sizes {
+            fs::write(src.join(format!("folder/{size}")), vec![42u8; size]).unwrap();
+        }
+        let mut nodes = scan_source_root(&src).unwrap();
+        nodes[0].ensure_children_loaded(&src);
+        let tasks = build_copy_plan(&nodes, &dst, "zip");
+        assert_eq!(tasks.len(), sizes.len());
+        let (tx, rx) = mpsc::channel();
+        let config = AppConfig {
+            verify_copies: true,
+            ..Default::default()
+        };
+        execute_tasks(
+            &tasks,
+            (&src, &dst, &tasks),
+            config,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            || {},
+        );
+        assert!(matches!(
+            rx.iter().last(),
+            Some(EngineEvent::AllFinished {
+                succeeded: 4,
+                failed: 0,
+                ..
+            })
+        ));
+        for size in sizes {
+            assert_eq!(
+                fs::read(dst.join(format!("folder/{size}"))).unwrap(),
+                vec![42u8; size]
+            );
         }
     }
 

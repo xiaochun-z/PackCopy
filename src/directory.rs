@@ -177,19 +177,25 @@ struct Progress {
 fn same_contents(src: &Path, dst: &Path, cancel: &AtomicBool) -> io::Result<bool> {
     let mut a = File::open(src)?;
     let mut b = File::open(dst)?;
-    if a.metadata()?.len() != b.metadata()?.len() {
+    let size = a.metadata()?.len();
+    if size != b.metadata()?.len() {
         return Ok(false);
     }
-    let mut left = vec![0; 256 * 1024];
+    let mut left = vec![0; size.clamp(1, 256 * 1024) as usize];
     let mut right = vec![0; left.len()];
+    let mut remaining = size;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let n = a.read(&mut left)?;
         if n == 0 {
-            return Ok(b.read(&mut right)? == 0);
+            return Ok(remaining == 0 && b.read(&mut right)? == 0);
         }
+        if n as u64 > remaining {
+            return Ok(false);
+        }
+        remaining -= n as u64;
         b.read_exact(&mut right[..n])?;
         if left[..n] != right[..n] {
             return Ok(false);
@@ -275,10 +281,16 @@ fn stage(
     file.set_permissions(fs::Permissions::from_mode(
         meta.permissions().mode() & 0o777,
     ))?;
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut buffer = vec![0; meta.len().clamp(1, 1024 * 1024) as usize];
     let mut done = 0;
     loop {
         let n = source.read(&mut buffer)?;
+        if n as u64 > meta.len() - done || (n == 0 && done != meta.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Source size changed",
+            ));
+        }
         if n == 0 {
             break;
         }

@@ -1278,18 +1278,25 @@ impl PackCopyApp {
             });
             ui.separator();
 
-            // Single synchronized ScrollArea for Beyond Compare 1:1 row alignment!
+            if self.source_tree.is_empty() {
+                ui.add_space(20.0);
+                ui.label(RichText::new(t.empty_tree_hint).weak());
+                return;
+            }
+            let row_height = ui.spacing().interact_size.y.max(24.0);
             egui::ScrollArea::vertical()
                 .id_salt("synced_dual_scroll")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.source_tree.is_empty() {
-                        ui.add_space(20.0);
-                        ui.label(RichText::new(t.empty_tree_hint).weak());
-                    } else {
+                .show_rows(
+                    ui,
+                    row_height,
+                    expanded_row_count(&self.source_tree),
+                    |ui, visible| {
                         let source_root = PathBuf::from(self.source_path.trim());
                         let dest_root = PathBuf::from(self.dest_path.trim());
                         let row_ctx = RowRenderCtx {
+                            visible,
+                            row_height,
                             lang,
                             source_root: &source_root,
                             dest_root: &dest_root,
@@ -1309,18 +1316,16 @@ impl PackCopyApp {
                         };
                         let mut row_idx = 0usize;
 
-                        for node in &mut self.source_tree {
-                            render_synced_row(
-                                ui,
-                                node,
-                                &row_ctx,
-                                0,
-                                &mut self.dest_probe_cache,
-                                &mut row_idx,
-                            );
-                        }
-                    }
-                });
+                        render_synced_rows(
+                            ui,
+                            &mut self.source_tree,
+                            &row_ctx,
+                            0,
+                            &mut self.dest_probe_cache,
+                            &mut row_idx,
+                        );
+                    },
+                );
         });
     }
 
@@ -1832,7 +1837,13 @@ fn compute_row_state(
     current_rel: Option<&str>,
     current_sub_rel: Option<&str>,
 ) -> RowRunState {
-    if !node.selected {
+    if !node.selected
+        || (completed_rel_paths.is_empty()
+            && in_run_done_subdirs.is_empty()
+            && failed_rel_paths.is_empty()
+            && current_rel.is_none()
+            && current_sub_rel.is_none())
+    {
         return RowRunState::Pending;
     }
     let key = normalize_rel_path(&node.rel_path);
@@ -1906,6 +1917,8 @@ fn paint_v_divider(ui: &mut egui::Ui, width: f32, height: f32) {
 }
 
 struct RowRenderCtx<'a> {
+    visible: std::ops::Range<usize>,
+    row_height: f32,
     lang: Lang,
     source_root: &'a Path,
     dest_root: &'a Path,
@@ -1924,13 +1937,78 @@ struct RowRenderCtx<'a> {
     active_pct: u32,
 }
 
+// Children of an expanded directory occupy at least one row (empty/error hint).
+// Scanning sorts directories first, so large runs of files cost no extra traversal.
+fn expanded_row_count(nodes: &[FileNode]) -> usize {
+    nodes.len()
+        + nodes
+            .iter()
+            .take_while(|n| n.is_dir)
+            .filter(|n| n.expanded && !n.compress)
+            .map(|n| expanded_row_count(&n.children).max(1))
+            .sum::<usize>()
+}
+
+fn render_synced_rows(
+    ui: &mut egui::Ui,
+    nodes: &mut [FileNode],
+    ctx: &RowRenderCtx<'_>,
+    depth: usize,
+    cache: &mut HashMap<PathBuf, DestProbe>,
+    next: &mut usize,
+) {
+    let mut remaining = nodes;
+    while let Some((node, rest)) = remaining.split_first_mut() {
+        if *next >= ctx.visible.end {
+            break;
+        }
+        if *next < ctx.visible.start && !node.is_dir {
+            // All remaining siblings are files. Skip them without probing the disk.
+            let skip = (ctx.visible.start - *next).min(1 + rest.len());
+            *next += skip;
+            remaining = &mut rest[skip - 1..];
+            continue;
+        }
+        remaining = rest;
+        let row = *next;
+        *next += 1;
+        if ctx.visible.contains(&row) {
+            ui.push_id(egui::Id::new(&node.rel_path), |ui| {
+                ui.set_min_height(ctx.row_height);
+                render_synced_row(ui, node, ctx, depth, cache, row);
+            });
+        }
+        if !node.is_dir || !node.expanded || node.compress {
+            continue;
+        }
+        if node.load_error.is_some() || node.children.is_empty() {
+            if ctx.visible.contains(next) {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ctx.row_height);
+                    ui.add_space((depth + 1) as f32 * 16.0 + 62.0);
+                    if let Some(err) = &node.load_error {
+                        ui.add(egui::Label::new(RichText::new(err).color(Color32::RED)).truncate())
+                            .on_hover_text(err);
+                    } else {
+                        ui.label(RichText::new(tr(ctx.lang).empty_dir_hint).weak().small());
+                    }
+                });
+            }
+            *next += 1;
+        } else {
+            render_synced_rows(ui, &mut node.children, ctx, depth + 1, cache, next);
+            node.sync_selection();
+        }
+    }
+}
+
 fn render_synced_row(
     ui: &mut egui::Ui,
     node: &mut FileNode,
     ctx: &RowRenderCtx<'_>,
     depth: usize,
     dest_probe_cache: &mut HashMap<PathBuf, DestProbe>,
-    row_idx: &mut usize,
+    current_row: usize,
 ) {
     // Compressed folders cannot be expanded (they map 1:1 to a single archive on the right)
     if node.compress && node.expanded {
@@ -1958,9 +2036,6 @@ fn render_synced_row(
         RowRunState::Failed => Some(fail_red),
         RowRunState::Pending => None,
     };
-
-    let current_row = *row_idx;
-    *row_idx += 1;
 
     let bg_idx = ui.painter().add(egui::Shape::Noop);
 
@@ -2410,23 +2485,6 @@ fn render_synced_row(
             ui.close_menu();
         }
     });
-
-    // Only recurse when expanded AND not compressed
-    if node.is_dir && node.expanded && !node.compress {
-        if let Some(err) = &node.load_error {
-            ui.colored_label(Color32::RED, err);
-        } else if node.children.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space((depth + 1) as f32 * 16.0 + 62.0);
-                ui.label(RichText::new(t.empty_dir_hint).weak().small());
-            });
-        } else {
-            for child in &mut node.children {
-                render_synced_row(ui, child, ctx, depth + 1, dest_probe_cache, row_idx);
-            }
-            node.sync_selection();
-        }
-    }
 }
 
 fn format_duration(secs: u64) -> String {
@@ -2501,6 +2559,89 @@ fn set_expanded_recursive(nodes: &mut [FileNode], expanded: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_preview_only_probes_visible_destinations() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("seed"), "x").unwrap();
+        let seed = scan_source_root(root.path()).unwrap().pop().unwrap();
+        let mut app = PackCopyApp::new();
+        app.source_path = root.path().display().to_string();
+        app.dest_path = root.path().join("out").display().to_string();
+        app.source_tree = (0..5000)
+            .map(|i| {
+                let mut node = seed.clone();
+                node.name = format!("file-{i:05}.txt");
+                node.rel_path = node.name.clone().into();
+                node.path = root.path().join(&node.name);
+                node
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        for frame in 0..4 {
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(500., 350.))],
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180., 740.),
+                )),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let _ = ctx.run(input, |ctx| {
+                if frame == 2 {
+                    ctx.input_mut(|input| input.smooth_scroll_delta.y = -200_000.);
+                }
+                app.render_dual_panes(ctx);
+            });
+            println!(
+                "frame {frame}: {:?}, {} cached paths",
+                start.elapsed(),
+                app.dest_probe_cache.len()
+            );
+        }
+        let dest = Path::new(&app.dest_path);
+        assert!(app
+            .dest_probe_cache
+            .contains_key(&dest.join("file-00000.txt")));
+        assert!(app
+            .dest_probe_cache
+            .contains_key(&dest.join("file-04999.txt")));
+        assert!(!app
+            .dest_probe_cache
+            .contains_key(&dest.join("file-02500.txt")));
+        assert!(app.dest_probe_cache.len() < 100);
+        assert_eq!(
+            build_copy_plan(&app.source_tree, Path::new("out"), "zip").len(),
+            5000
+        );
+    }
+
+    #[test]
+    fn expanded_rows_include_hints_and_exclude_collapsed_descendants() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dir");
+        fs::create_dir_all(dir.join("empty")).unwrap();
+        fs::create_dir(dir.join("unreadable")).unwrap();
+        fs::write(dir.join("child"), "data").unwrap();
+        fs::write(root.path().join("last"), "data").unwrap();
+        let mut nodes = scan_source_root(root.path()).unwrap();
+        assert_eq!(expanded_row_count(&nodes), 2);
+        let parent = &mut nodes[0];
+        parent.ensure_children_loaded(root.path());
+        parent.expanded = true;
+        fs::remove_dir(dir.join("unreadable")).unwrap();
+        for child in &mut parent.children[..2] {
+            child.ensure_children_loaded(root.path());
+            child.expanded = true;
+        }
+        assert!(parent.children[1].load_error.is_some());
+        assert_eq!(expanded_row_count(&nodes), 7);
+        nodes[0].children[0].expanded = false;
+        assert_eq!(expanded_row_count(&nodes), 6);
+        nodes[0].set_compress_only(true);
+        assert_eq!(expanded_row_count(&nodes), 2);
+    }
 
     #[test]
     fn test_dual_pane_layout_has_visible_scroll_area_and_rows() {
